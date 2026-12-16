@@ -2,7 +2,7 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
-use soroban_sdk::{vec, Env, Symbol};
+use soroban_sdk::{vec, Env, Event as _, Symbol};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -783,4 +783,75 @@ fn test_latest_entries_clamps_and_handles_short_log() {
     assert_eq!(client.latest_entries(&10u32).len(), 1);
     // Oversized n is clamped to MAX_PAGE_SIZE rather than rejected.
     assert_eq!(client.latest_entries(&(MAX_PAGE_SIZE + 50)).len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Two-step admin transfer (#924)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_admin_transfer_happy_path() {
+    let env = Env::default();
+    let (admin, id, client) = setup(&env);
+    let new_admin = Address::generate(&env);
+    assert_eq!(client.get_pending_admin(), None);
+
+    client.propose_admin(&admin, &new_admin);
+    assert_eq!(
+        env.events().all(),
+        std::vec![AdminProposed { current: admin.clone(), proposed: new_admin.clone() }
+            .to_xdr(&env, &id)]
+    );
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+    assert_eq!(client.get_admin(), admin);
+
+    client.accept_admin(&new_admin);
+    assert_eq!(
+        env.events().all(),
+        std::vec![AdminTransferred { new_admin: new_admin.clone(), old_admin: admin.clone() }
+            .to_xdr(&env, &id)]
+    );
+    assert_eq!(client.get_admin(), new_admin);
+    assert_eq!(client.get_pending_admin(), None);
+
+    assert_eq!(client.try_pause(&admin), Err(Ok(Error::NotAuthorized)));
+    client.pause(&new_admin);
+}
+
+#[test]
+fn test_accept_admin_rejects_unauthorized() {
+    let env = Env::default();
+    let (admin, _id, client) = setup(&env);
+    let (new_admin, other) = (Address::generate(&env), Address::generate(&env));
+
+    assert_eq!(client.try_accept_admin(&other), Err(Ok(Error::NoPendingAdmin)));
+    client.propose_admin(&admin, &new_admin);
+    assert_eq!(client.try_accept_admin(&other), Err(Ok(Error::PendingAdminMismatch)));
+
+    // Naming the proposed admin without its signature must fail too.
+    env.set_auths(&[]);
+    assert!(client.try_accept_admin(&new_admin).is_err());
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin));
+}
+
+#[test]
+fn test_cancel_admin_proposal() {
+    let env = Env::default();
+    let (admin, id, client) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    assert_eq!(client.try_propose_admin(&new_admin, &new_admin), Err(Ok(Error::NotAuthorized)));
+    assert_eq!(client.try_cancel_admin_proposal(&admin), Err(Ok(Error::NoPendingAdmin)));
+    client.propose_admin(&admin, &new_admin);
+    assert_eq!(client.try_cancel_admin_proposal(&new_admin), Err(Ok(Error::NotAuthorized)));
+
+    client.cancel_admin_proposal(&admin);
+    assert_eq!(
+        env.events().all(),
+        std::vec![AdminProposalCancelled { current: admin.clone() }.to_xdr(&env, &id)]
+    );
+    assert_eq!(client.get_pending_admin(), None);
+    assert_eq!(client.try_accept_admin(&new_admin), Err(Ok(Error::NoPendingAdmin)));
+    assert_eq!(client.get_admin(), admin);
 }

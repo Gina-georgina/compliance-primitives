@@ -209,6 +209,8 @@ enum DataKey {
     ActionCount(Symbol),
     /// Index mapping for an action: (action, action_seq) -> entry index.
     ActionEntry(Symbol, u64),
+    /// Proposed admin that has not yet accepted the transfer.
+    PendingAdmin,
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +250,29 @@ pub struct Unpaused {
     pub admin: Address,
 }
 
+/// Emitted when a new admin is proposed via `propose_admin`.
+#[contractevent]
+pub struct AdminProposed {
+    #[topic]
+    pub current: Address,
+    pub proposed: Address,
+}
+
+/// Emitted when a pending proposal is cancelled via `cancel_admin_proposal`.
+#[contractevent]
+pub struct AdminProposalCancelled {
+    #[topic]
+    pub current: Address,
+}
+
+/// Emitted when the proposed admin accepts via `accept_admin`.
+#[contractevent]
+pub struct AdminTransferred {
+    #[topic]
+    pub new_admin: Address,
+    pub old_admin: Address,
+}
+
 /// Emitted when a writer is added to the allowlist.
 #[contractevent]
 pub struct WriterAdded {
@@ -285,6 +310,10 @@ pub enum Error {
     DetailTooLong = 6,
     /// The caller is not an authorized writer in the allowlist.
     NotWriter = 7,
+    /// No admin transfer is pending.
+    NoPendingAdmin = 8,
+    /// The caller of `accept_admin` is not the proposed admin.
+    PendingAdminMismatch = 9,
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +368,45 @@ impl AuditLog {
             .instance()
             .get(&DataKey::Admin)
             .ok_or(Error::NotInitialized)
+    }
+
+    /// Propose a new admin. Admin-only. The current admin keeps control until
+    /// `new_admin` calls `accept_admin`. Replaces any earlier proposal.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        AdminProposed { current: admin, proposed: new_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Accept a pending admin transfer. Must be called by the proposed admin.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        new_admin.require_auth();
+        let pending = Self::get_pending_admin(env.clone()).ok_or(Error::NoPendingAdmin)?;
+        if pending != new_admin {
+            return Err(Error::PendingAdminMismatch);
+        }
+        let old_admin = Self::get_admin(env.clone())?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminTransferred { new_admin, old_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending admin proposal. Only the current admin can cancel.
+    pub fn cancel_admin_proposal(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        if !env.storage().instance().has(&DataKey::PendingAdmin) {
+            return Err(Error::NoPendingAdmin);
+        }
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminProposalCancelled { current: admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Return the proposed admin, or `None` if no transfer is pending.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     /// Pause all write operations. Admin-only.

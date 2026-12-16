@@ -417,6 +417,14 @@ Maintain an on-chain, append-only audit trail of compliance events. Other primit
 **Tests verifying this invariant**:
 - `contracts/audit-log/src/test.rs:test_double_initialize_fails`
 
+#### Invariant 4.3.7: Admin Transfer Requires Both Parties
+**Statement**: The admin changes only when the current admin calls `propose_admin` and the proposed address then calls `accept_admin`. Until then the current admin keeps control and may call `cancel_admin_proposal`.
+
+**Tests verifying this invariant**:
+- `contracts/audit-log/src/test.rs:test_admin_transfer_happy_path`
+- `contracts/audit-log/src/test.rs:test_accept_admin_rejects_unauthorized`
+- `contracts/audit-log/src/test.rs:test_cancel_admin_proposal`
+
 ### 4.4 Threat Model
 
 #### Threat 4.4.1: Forged Entries from an Untrusted Source
@@ -900,6 +908,27 @@ Compose an admin-managed, mutable list of compliance checks against arbitrary pr
 **Proof**: `src/lib.rs:155-157`, identical pattern to Invariant 1.3.4.
 
 **Tests verifying this invariant**: covered only implicitly (no dedicated `test_double_initialize_fails` exists for this contract, unlike `audit-log`, `multisig-admin`, and `compliance-aggregator`). **Gap identified**.
+
+#### Invariant 9.3.7: Every Policy Mutation Bumps `policy_version`
+**Statement**: `get_policy_version(name)` starts at 1 and increases by 1 on each successful mutation of that policy. Failed calls, reads and evaluations never change it.
+
+| Call | Effect on version |
+|---|---|
+| `initialize`, `create_policy` | Set to 1 for the new policy |
+| `add_check`, `add_check_to_policy` | +1 |
+| `remove_check`, `remove_check_from_policy` | +1 |
+| `swap_checks`, `swap_checks_in_policy` | +1 |
+| `clear_checks`, `clear_checks_in_policy` | +1 |
+| `set_max_checks` | +1 |
+| `set_policy_admin` | +1 |
+| `set_circuit_breaker`, `pause`, `unpause`, `propose_upgrade`, `commit_upgrade`, `cancel_upgrade` | None |
+
+The unnamed variants act on the default policy. `remove_policy` deletes the version with the policy, and recreating the same name starts again at 1.
+
+**Caching**: the version covers policy configuration only. It does not change when the circuit breaker or the state of a check contract changes, so do not use it to cache evaluation results.
+
+**Tests verifying this invariant**:
+- `contracts/policy-engine/src/test.rs:test_policy_version_bumps_on_each_mutation`
 
 ### 9.4 Threat Model
 
