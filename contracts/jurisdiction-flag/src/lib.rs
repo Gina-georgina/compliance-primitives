@@ -41,12 +41,16 @@
 //! **Callers**: the configured issuer or compliance officer may call
 //! `set_jurisdiction`, `set_jurisdiction_until`, `add_jurisdiction`, and
 //! `set_multiple_jurisdictions`; only the issuer may call
-//! `remove_jurisdiction`, `remove_jurisdiction_multiple`, or `upgrade`.
+//! removal, pause, and timelocked upgrade operations.
 //! `set_jurisdiction` / `get_jurisdiction` remain single-code conveniences.
 //! Use `add_jurisdiction`, `remove_jurisdiction`, and `list_jurisdictions`
 //! for the multi-code model. Any contract or off-chain client can read codes
 //! and call `is_permitted_jurisdiction(address, allowed_codes)` directly.
 #![no_std]
+
+#[cfg(test)]
+#[macro_use]
+extern crate std;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contractmeta, contracttype, Address,
@@ -69,7 +73,7 @@ pub const COMPLIANCE_CHECK_INTERFACE_VERSION: u32 = 2;
 pub const CHECK_CODE_OK: u32 = 0;
 /// Reason code returned by `is_compliant` when the address has no active
 /// jurisdiction code (never flagged, or its flag expired).
-pub const CHECK_CODE_NO_JURISDICTION: u32 = 1;
+pub const CHECK_CODE_NO_JURISDICTION: u32 = 3;
 
 /// Result of a shared `ComplianceCheck` check (#807): whether the address is
 /// allowed, plus a reason code explaining the outcome.
@@ -131,6 +135,9 @@ pub const MAX_CODES_PER_ADDRESS: u32 = 8;
 pub const MAX_GROUP_CODES: u32 = 64;
 /// Maximum length in bytes of a jurisdiction group name.
 pub const MAX_GROUP_NAME_LEN: u32 = 32;
+
+/// Minimum delay for a WASM upgrade proposal (~1 day at 5 seconds per ledger).
+pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 
 #[contracttype]
 #[derive(Clone)]
@@ -251,14 +258,6 @@ pub struct ComplianceOfficerRevoked {
     pub officer: Address,
 }
 
-/// Emitted when `upgrade` replaces the contract WASM.
-#[contractevent]
-pub struct UpgradePerformed {
-    #[topic]
-    pub issuer: Address,
-    pub new_wasm_hash: BytesN<32>,
-}
-
 #[contractevent]
 pub struct Paused {
     #[topic]
@@ -308,6 +307,10 @@ pub enum Error {
     JurisdictionCooldownActive = 11,
     /// `set_group` was given an empty or malformed group name, or no codes.
     InvalidGroup = 12,
+    /// Upgrade delay is shorter than [`MIN_UPGRADE_DELAY_LEDGERS`].
+    UpgradeDelayTooShort = 13,
+    /// No upgrade is pending, or its timelock has not elapsed.
+    UpgradeNotReady = 14,
 }
 
 #[contract]
@@ -352,7 +355,7 @@ impl JurisdictionFlag {
     /// `current_issuer`, which must be the stored issuer.
     ///
     /// Takes effect immediately: the old issuer loses all privileges
-    /// (including `upgrade`, `pause`, and managing the compliance officer)
+    /// (including upgrades, `pause`, and managing the compliance officer)
     /// as soon as this call succeeds. The compliance-officer assignment is
     /// left untouched. Deliberately *not* blocked by `pause`, so a
     /// compromised or rotated issuer key can always be replaced.
@@ -446,7 +449,7 @@ impl JurisdictionFlag {
     /// - [`remove_jurisdiction`](Self::remove_jurisdiction) and
     ///   [`remove_jurisdiction_multiple`](Self::remove_jurisdiction_multiple)
     /// - [`pause`](Self::pause) / [`unpause`](Self::unpause)
-    /// - [`upgrade`](Self::upgrade)
+    /// - [`propose_upgrade`](Self::propose_upgrade)
     /// - [`set_compliance_officer`](Self::set_compliance_officer) /
     ///   [`revoke_compliance_officer`](Self::revoke_compliance_officer)
     ///
@@ -482,7 +485,7 @@ impl JurisdictionFlag {
     /// ([`remove_jurisdiction`](Self::remove_jurisdiction),
     /// [`remove_jurisdiction_multiple`](Self::remove_jurisdiction_multiple),
     /// [`pause`](Self::pause), [`unpause`](Self::unpause),
-    /// [`upgrade`](Self::upgrade)) were already issuer-only via
+    /// [`propose_upgrade`](Self::propose_upgrade)) were already issuer-only via
     /// `require_issuer` and are unaffected.
     ///
     /// Auth: gated by [`require_issuer`] — only the issuer may revoke the delegated role.
@@ -990,7 +993,7 @@ impl JurisdictionFlag {
     ///
     /// Reason codes (#807):
     /// - [`CHECK_CODE_OK`] (`0`): a jurisdiction code is set; `allowed` is `true`.
-    /// - [`CHECK_CODE_NO_JURISDICTION`] (`1`): no active jurisdiction code
+    /// - [`CHECK_CODE_NO_JURISDICTION`] (`3`): no active jurisdiction code
     ///   (never flagged, or the flag expired); `allowed` is `false`.
     ///
     /// Use [`is_permitted_jurisdiction`] when you need to enforce a specific
@@ -1036,23 +1039,58 @@ impl JurisdictionFlag {
         Ok(())
     }
 
-    /// Upgrade the contract WASM. Issuer-only.
-    ///
-    /// Uses Soroban's native `update_current_contract_wasm` host function to
-    /// swap the contract code behind the same contract ID. All existing
-    /// storage (issuer address, jurisdiction flags) is preserved across the
-    /// upgrade. The issuer's auth is verified before the upgrade proceeds.
-    pub fn upgrade(env: Env, issuer: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+    /// Propose a WASM upgrade that can be committed after the minimum delay.
+    /// Issuer-only. `new_wasm_hash` must identify previously uploaded contract
+    /// Wasm, and `delay_ledgers` must be at least
+    /// [`MIN_UPGRADE_DELAY_LEDGERS`]. A new proposal replaces any existing one.
+    pub fn propose_upgrade(
+        env: Env,
+        issuer: Address,
+        new_wasm_hash: BytesN<32>,
+        delay_ledgers: u32,
+    ) -> Result<(), Error> {
         Self::require_issuer(&env, &issuer)?;
-        env.storage().instance().remove(&DataKey::PendingUpgrade);
-        UpgradePerformed {
-            issuer,
-            new_wasm_hash,
+        if delay_ledgers < MIN_UPGRADE_DELAY_LEDGERS {
+            return Err(Error::UpgradeDelayTooShort);
         }
-        .publish(&env);
+        let state = UpgradeState {
+            new_wasm: new_wasm_hash,
+            activated_at: u64::from(env.ledger().sequence())
+                .saturating_add(u64::from(delay_ledgers)),
+        };
+        env.storage().instance().set(&DataKey::PendingUpgrade, &state);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upgprop"),),
+            (issuer, delay_ledgers),
+        );
         Ok(())
     }
 
+    /// Commit a previously proposed upgrade once its delay has elapsed.
+    /// Issuer-only.
+    pub fn commit_upgrade(env: Env, issuer: Address) -> Result<(), Error> {
+        Self::require_issuer(&env, &issuer)?;
+        let state: UpgradeState = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(Error::UpgradeNotReady)?;
+        if u64::from(env.ledger().sequence()) < state.activated_at {
+            return Err(Error::UpgradeNotReady);
+        }
+        env.deployer().update_current_contract_wasm(state.new_wasm);
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("upgcommit"),), (issuer,));
+        Ok(())
+    }
+
+    /// Cancel a pending upgrade proposal. Issuer-only.
+    pub fn cancel_upgrade(env: Env, issuer: Address) -> Result<(), Error> {
+        Self::require_issuer(&env, &issuer)?;
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Ok(())
+    }
     /// Strict single-address auth gate — only the address stored as `issuer`
     /// at [`initialize`] time may pass.
     ///

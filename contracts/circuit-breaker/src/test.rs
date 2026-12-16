@@ -52,12 +52,13 @@ fn test_guardian_can_freeze_but_cannot_unfreeze() {
     client.add_guardian(&admin, &guardian);
 
     client.freeze(&guardian, &None);
-    assert!(client.is_frozen());
-
-    client.freeze(&admin, &None);
     let topics = event_topics(&env, 0);
     assert_eq!(topics[0], xdr::ScVal::try_from_val(&env, &soroban_sdk::Symbol::new(&env, "frozen")).unwrap());
-    assert_eq!(topics[1], address_topic(&env, &admin));
+    assert_eq!(topics[1], address_topic(&env, &guardian));
+    assert!(client.is_frozen());
+
+    assert_eq!(client.try_unfreeze(&guardian), Err(Ok(Error::NotAuthorized)));
+    assert!(client.is_frozen());
 
     client.unfreeze(&admin);
     let topics = event_topics(&env, 0);
@@ -85,24 +86,6 @@ fn test_non_admin_cannot_freeze_or_unfreeze() {
     let unfreeze_result = client.try_unfreeze(&impostor);
     assert_eq!(unfreeze_result, Err(Ok(Error::NotAuthorized)));
     assert!(client.is_frozen());
-}
-
-#[test]
-fn test_guardian_can_freeze_but_cannot_unfreeze() {
-    let env = Env::default();
-    let (admin, client) = setup(&env);
-    let guardian = Address::generate(&env);
-    client.add_guardian(&admin, &guardian);
-
-    client.freeze(&guardian, &None);
-    assert!(client.is_frozen());
-
-    let result = client.try_unfreeze(&guardian);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-    assert!(client.is_frozen());
-
-    client.unfreeze(&admin);
-    assert!(!client.is_frozen());
 }
 
 #[test]
@@ -532,10 +515,9 @@ fn fuzz_guardian_sequences(seed: u64, iterations: u64, ops: u64) {
                     }
                 }
                 _ => {
-                    // unfreeze: admin or a current guardian may unfreeze.
-                    let allowed = is_admin || client.is_guardian(&caller);
+                    // unfreeze: admin-only; guardians can only freeze.
                     let result = client.try_unfreeze(&caller);
-                    if allowed {
+                    if is_admin {
                         assert!(result.is_ok(), "authorized unfreeze must succeed");
                     } else {
                         assert_eq!(result, Err(Ok(Error::NotAuthorized)));
@@ -544,7 +526,7 @@ fn fuzz_guardian_sequences(seed: u64, iterations: u64, ops: u64) {
             }
 
             // Invariant: the guardian list has no duplicates.
-            let guardians = client.get_guardians();
+            let guardians = client.list_guardians();
             let mut seen: std::vec::Vec<Address> = std::vec::Vec::new();
             for g in guardians.iter() {
                 assert!(
@@ -587,32 +569,24 @@ fn test_add_and_remove_guardian_emit_events() {
     let guardian = Address::generate(&env);
 
     client.add_guardian(&admin, &guardian);
-    let added = env.events().all();
+    let added = compliance_test_trace::decoded_events(&env);
     let (_contract_id, topics, _data) = added.last().unwrap();
-    assert_eq!(
-        topics.get_unchecked(0),
-        soroban_sdk::Symbol::new(&env, "guardian_added").into_val(&env)
-    );
-    assert_eq!(topics.get_unchecked(1), admin.clone().into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(0), &soroban_sdk::Symbol::new(&env, "guardian_added").into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(1), &admin.clone().into_val(&env));
 
     // Adding an existing guardian must NOT emit another event.
-    let count = env.events().all().len();
     client.add_guardian(&admin, &guardian);
-    assert_eq!(env.events().all().len(), count);
+    assert!(env.events().all().events().is_empty());
 
     client.remove_guardian(&admin, &guardian);
-    let removed = env.events().all();
+    let removed = compliance_test_trace::decoded_events(&env);
     let (_contract_id, topics, _data) = removed.last().unwrap();
-    assert_eq!(
-        topics.get_unchecked(0),
-        soroban_sdk::Symbol::new(&env, "guardian_removed").into_val(&env)
-    );
-    assert_eq!(topics.get_unchecked(1), admin.clone().into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(0), &soroban_sdk::Symbol::new(&env, "guardian_removed").into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(1), &admin.clone().into_val(&env));
 
     // Removing a non-guardian must NOT emit another event.
-    let count = env.events().all().len();
     client.remove_guardian(&admin, &guardian);
-    assert_eq!(env.events().all().len(), count);
+    assert!(env.events().all().events().is_empty());
 }
 
 // ---- #778 timed freezes ----
@@ -640,7 +614,7 @@ fn test_freeze_for_emits_event_and_never_shortens() {
     let (admin, client) = setup(&env);
     let start = env.ledger().sequence();
     client.freeze_for(&admin, &500);
-    assert!(!env.events().all().is_empty());
+    assert!(!env.events().all().events().is_empty());
     let until = client.freeze_for(&admin, &10);
     assert_eq!(until, start + 500);
 }
@@ -686,7 +660,7 @@ fn test_global_freeze_overrides_scopes() {
     let env = Env::default();
     let (admin, client) = setup(&env);
     let transfer = Symbol::new(&env, "transfer");
-    client.freeze(&admin);
+    client.freeze(&admin, &None);
     assert!(client.is_frozen_scope(&transfer));
     client.unfreeze(&admin);
     client.freeze_for(&admin, &50);

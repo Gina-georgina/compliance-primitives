@@ -78,6 +78,10 @@ fn test_remove_jurisdiction_multiple_resource_fee_benchmark() {
     let env = Env::default();
     let (issuer, _contract_id, client) = setup(&env);
 
+    // Large batches exceed the default test budget; only the numbers matter here.
+    env.cost_estimate().budget().reset_unlimited();
+    env.cost_estimate().disable_resource_limits();
+
     let mut crossing_point: Option<u32> = None;
 
     for &batch_size in BENCHMARK_BATCH_SIZES.iter() {
@@ -89,16 +93,16 @@ fn test_remove_jurisdiction_multiple_resource_fee_benchmark() {
         }
 
         let mut budget = env.cost_estimate().budget();
-        budget.reset_default();
+        budget.reset_unlimited();
         client.remove_jurisdiction_multiple(&issuer, &addresses);
 
         let cpu = budget.cpu_instruction_cost();
         let memory = budget.memory_bytes_cost();
 
         // Each cleared address consumes one write entry; record the first batch
-        // size whose write-entry cost exceeds the default per-invocation budget.
+        // size whose write-entry cost reaches the default per-invocation budget.
         let write_entries = batch_size as u64;
-        if write_entries > DEFAULT_WRITE_ENTRY_BUDGET && crossing_point.is_none() {
+        if write_entries >= DEFAULT_WRITE_ENTRY_BUDGET && crossing_point.is_none() {
             crossing_point = Some(batch_size);
         }
 
@@ -175,25 +179,25 @@ fn test_multi_code_jurisdiction_mutations_reject_unauthorized_callers() {
 #[test]
 fn test_get_jurisdiction_emits_expired_event_for_expired_flag() {
     let env = Env::default();
-    let (issuer, _contract_id, client) = setup(&env);
+    let (issuer, contract_id, client) = setup(&env);
     let alice = Address::generate(&env);
     let code = String::from_str(&env, "US");
 
-    client.set_jurisdiction(&issuer, &alice, &code);
+    let expiry = env.ledger().sequence() + 100;
+    client.set_jurisdiction_until(&issuer, &alice, &code, &expiry);
 
     // Advance the ledger past the flag's expiry so the read enforces expiry.
-    let expiry = client.get_jurisdiction_expiry(&alice).unwrap();
-    env.ledger().set_timestamp(expiry + 1);
+    env.ledger().set_sequence_number(expiry + 1);
 
     assert_eq!(client.get_jurisdiction(&alice), None);
-
-    let events = env.events().all();
-    let expired = events.iter().any(|(_, topics, _)| {
-        topics
-            .iter()
-            .any(|topic| topic == &Symbol::new(&env, "JurisdictionExpired").into())
-    });
-    assert!(expired, "JurisdictionExpired event was not published");
+    assert_eq!(
+        env.events().all(),
+        std::vec![soroban_sdk::Event::to_xdr(
+            &JurisdictionExpired { address: alice },
+            &env,
+            &contract_id,
+        )]
+    );
 }
 
 #[test]
@@ -377,7 +381,6 @@ mod issuer_transfer {
 
         assert_eq!(client.get_issuer(), issuer);
         client.transfer_issuer(&issuer, &new_issuer);
-        assert_eq!(client.get_issuer(), new_issuer);
 
         assert_eq!(
             env.events().all(),
@@ -395,6 +398,7 @@ mod issuer_transfer {
                 ),
             ]
         );
+        assert_eq!(client.get_issuer(), new_issuer);
 
         let alice = Address::generate(&env);
         let code = String::from_str(&env, "US");
@@ -737,7 +741,7 @@ fn test_compliance_officer_entry_point_access_matrix() {
     client.set_compliance_officer(&issuer, &officer);
 
     macro_rules! check_access {
-        ($name:literal, $result:expr, $expected:expr) => {{
+        ($name:expr, $result:expr, $expected:expr) => {{
             let actual = match $result {
                 Ok(Ok(())) => true,
                 Err(Ok(Error::NotAuthorized)) => false,
@@ -761,7 +765,7 @@ fn test_compliance_officer_entry_point_access_matrix() {
         ("transfer_issuer", false),
         ("propose_issuer", false),
         ("cancel_issuer_proposal", false),
-        ("upgrade", false),
+        ("propose_upgrade", false),
     ];
 
     for (entry_point, expected) in officer_entry_points {
@@ -829,11 +833,11 @@ fn test_compliance_officer_entry_point_access_matrix() {
                 client.try_cancel_issuer_proposal(&officer),
                 expected
             ),
-            "upgrade" => {
+            "propose_upgrade" => {
                 let wasm_hash = BytesN::from_array(&env, &[0; 32]);
                 check_access!(
                     entry_point,
-                    client.try_upgrade(&officer, &wasm_hash),
+                    client.try_propose_upgrade(&officer, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS),
                     expected
                 );
             }
@@ -910,7 +914,7 @@ fn test_propose_issuer_emits_event() {
 
     let events = env.events().all();
     // There should be at least one event (IssuerProposed).
-    assert!(!events.is_empty());
+    assert!(!events.events().is_empty());
 }
 
 #[test]
@@ -920,12 +924,9 @@ fn test_accept_issuer_emits_event() {
     let new_issuer = Address::generate(&env);
 
     client.propose_issuer(&issuer, &new_issuer);
-    let events_before = env.events().all().len();
-
     client.accept_issuer(&new_issuer);
 
-    let events_after = env.events().all().len();
-    assert!(events_after > events_before, "accept_issuer must emit an event");
+    assert!(!env.events().all().events().is_empty(), "accept_issuer must emit an event");
 }
 
 #[test]
@@ -988,12 +989,10 @@ fn test_cancel_issuer_proposal_emits_event() {
     let new_issuer = Address::generate(&env);
 
     client.propose_issuer(&issuer, &new_issuer);
-    let before = env.events().all().len();
-
     client.cancel_issuer_proposal(&issuer);
 
     assert!(
-        env.events().all().len() > before,
+        !env.events().all().events().is_empty(),
         "cancel_issuer_proposal must emit an event"
     );
 }
@@ -1198,27 +1197,20 @@ fn test_set_and_revoke_compliance_officer_emit_events() {
     let officer = Address::generate(&env);
 
     client.set_compliance_officer(&issuer, &officer);
-    let events = env.events().all();
+    let events = compliance_test_trace::decoded_events(&env);
     let (_contract_id, topics, _data) = events.last().unwrap();
-    assert_eq!(
-        topics.get_unchecked(0),
-        soroban_sdk::Symbol::new(&env, "compliance_officer_set").into_val(&env)
-    );
-    assert_eq!(topics.get_unchecked(1), issuer.clone().into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(0), &soroban_sdk::Symbol::new(&env, "compliance_officer_set").into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(1), &issuer.clone().into_val(&env));
 
     client.revoke_compliance_officer(&issuer);
-    let events = env.events().all();
+    let events = compliance_test_trace::decoded_events(&env);
     let (_contract_id, topics, _data) = events.last().unwrap();
-    assert_eq!(
-        topics.get_unchecked(0),
-        soroban_sdk::Symbol::new(&env, "compliance_officer_revoked").into_val(&env)
-    );
-    assert_eq!(topics.get_unchecked(1), issuer.clone().into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(0), &soroban_sdk::Symbol::new(&env, "compliance_officer_revoked").into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(1), &issuer.clone().into_val(&env));
 
     // Revoking when no officer is set must NOT emit another event.
-    let count = env.events().all().len();
     client.revoke_compliance_officer(&issuer);
-    assert_eq!(env.events().all().len(), count);
+    assert!(env.events().all().events().is_empty());
 }
 
 // ---------------------------------------------------------------------------

@@ -41,6 +41,39 @@ pub fn print_events(env: &Env, label: &str) {
     std::println!("--- events: {label} ---\n{}", format_events(&env.events().all()));
 }
 
+/// Decode the events of the last contract invocation into the
+/// `(contract, topics, data)` tuples the SDK accepts as expected values.
+///
+/// `env.events().all()` only exposes raw XDR; use this when a test needs to
+/// pick out or inspect individual events.
+pub fn decoded_events(env: &Env) -> Vec<(Address, Vec<Val>, Val)> {
+    use soroban_sdk::testutils::Events as _;
+    let mut out = Vec::new(env);
+    for event in env.events().all().events() {
+        let Some(id) = &event.contract_id else { continue };
+        let address = ScVal::Address(xdr::ScAddress::Contract(id.clone()));
+        let ContractEventBody::V0(body) = &event.body;
+        let mut topics = Vec::new(env);
+        for topic in body.topics.iter() {
+            topics.push_back(Val::try_from_val(env, topic).unwrap());
+        }
+        out.push_back((
+            Address::try_from_val(env, &address).unwrap(),
+            topics,
+            Val::try_from_val(env, &body.data).unwrap(),
+        ));
+    }
+    out
+}
+
+/// `assert_eq!` for two raw [`Val`]s, which don't implement `PartialEq`.
+#[track_caller]
+pub fn assert_val_eq(env: &Env, actual: &Val, expected: &Val) {
+    let actual = ScVal::try_from_val(env, actual).unwrap();
+    let expected = ScVal::try_from_val(env, expected).unwrap();
+    assert_eq!(actual, expected);
+}
+
 /// Like `assert_eq!(actual, expected)` for events, but on mismatch panics
 /// with both sides pretty-printed instead of a raw XDR dump.
 ///

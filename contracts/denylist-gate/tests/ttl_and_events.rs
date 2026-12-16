@@ -58,7 +58,7 @@ fn every_persistent_write_extends_ttl() {
     client.initialize(&admin);
     let address = Address::generate(&env);
     client.add_to_denylist(&admin, &address);
-    let key = (Symbol::new(&env, "Denied"), address.clone());
+    let key = (Symbol::new(&env, "DenyEntry"), address.clone());
     assert_eq!(ttl(&env, &id, key), 6_311_520);
 
     let other = Address::generate(&env);

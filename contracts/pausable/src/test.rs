@@ -1,9 +1,9 @@
 use crate::{
     is_paused, pause, pause_with_reason, paused_since, pause_reason, require_not_paused,
-    require_paused, unpause,
+    require_paused, unpause, PauserChanged, PAUSER_CHANGED,
 };
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
-use soroban_sdk::{contract, contractimpl, Address, Env, String, Symbol, TryFromVal, Val};
+use soroban_sdk::{contract, contractimpl, vec, Address, Env, IntoVal, String, Symbol};
 
 /// Minimal harness contract so we can exercise the pausable helpers inside a
 /// real Soroban `Env`. All calls go through `env.register(Harness, ())`,
@@ -80,11 +80,13 @@ impl Harness {
     // ─── pauser role ────────────────────────────────────────────────────────
 
     pub fn set_pauser(env: Env, admin: Address, pauser: Address) {
-        crate::set_pauser(&env, &admin, &pauser);
+        Self::require_admin(&env, &admin);
+        crate::set_pauser(&env, &pauser);
     }
 
     pub fn clear_pauser(env: Env, admin: Address) {
-        crate::clear_pauser(&env, &admin);
+        Self::require_admin(&env, &admin);
+        crate::clear_pauser(&env);
     }
 
     pub fn get_pauser(env: Env) -> Option<Address> {
@@ -92,11 +94,31 @@ impl Harness {
     }
 
     pub fn pause_as_pauser(env: Env, pauser: Address) {
-        crate::pause_as_pauser(&env, &pauser);
+        pauser.require_auth();
+        let admin = Self::stored_admin(&env).unwrap();
+        assert!(crate::pause_authorized(&env, &pauser, &admin));
     }
 
+    /// `unpause` is admin-only, so the harness gates it on the admin.
     pub fn unpause_as_pauser(env: Env, pauser: Address) {
-        crate::unpause_as_pauser(&env, &pauser);
+        Self::require_admin(&env, &pauser);
+        crate::unpause(&env);
+    }
+}
+
+impl Harness {
+    fn stored_admin(env: &Env) -> Option<Address> {
+        env.storage().instance().get(&Symbol::new(env, "admin"))
+    }
+
+    /// The crate leaves admin checks to its consumer. The first caller becomes
+    /// the harness admin; every later call must come from that address.
+    fn require_admin(env: &Env, admin: &Address) {
+        admin.require_auth();
+        match Self::stored_admin(env) {
+            Some(stored) => assert_eq!(stored, *admin),
+            None => env.storage().instance().set(&Symbol::new(env, "admin"), admin),
+        }
     }
 }
 
@@ -447,19 +469,6 @@ fn test_unpause_scope_and_global_unpause() {
     assert!(!client.is_paused_scope(&PauseScope::Redeem));
 }
 
-/// Returns `true` if the event log contains an event whose first topic is
-/// `name` and whose data equals `data`.
-fn has_event(env: &Env, name: &str, data: &Val) -> bool {
-    let target = Symbol::new(env, name);
-    env.events().all().iter().any(|(_, topics, value)| {
-        let topic_matches = topics
-            .get(0)
-            .map(|t| Symbol::try_from_val(env, &t) == Ok(target.clone()))
-            .unwrap_or(false);
-        topic_matches && value == *data
-    })
-}
-
 #[test]
 fn test_get_pauser_default_is_none() {
     let env = Env::default();
@@ -609,11 +618,20 @@ fn test_pauser_change_events_emitted() {
     let admin = Address::generate(&env);
     let pauser = Address::generate(&env);
 
+    let expected = |pauser: Option<Address>| {
+        vec![
+            &env,
+            (
+                id.clone(),
+                (PAUSER_CHANGED,).into_val(&env),
+                PauserChanged { pauser }.into_val(&env),
+            ),
+        ]
+    };
+
     client.set_pauser(&admin, &pauser);
-    let set_data = Val::try_from_val(&env, &Some(pauser.clone())).unwrap();
-    assert!(has_event(&env, "pauser_set", &set_data));
+    assert_eq!(env.events().all(), expected(Some(pauser.clone())));
 
     client.clear_pauser(&admin);
-    let cleared_data = Val::try_from_val(&env, &Option::<Address>::None).unwrap();
-    assert!(has_event(&env, "pauser_cleared", &cleared_data));
+    assert_eq!(env.events().all(), expected(None));
 }

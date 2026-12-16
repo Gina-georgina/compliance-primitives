@@ -197,11 +197,22 @@ fn fuzz_validate_jurisdiction_code_bytes() {
 fn check_validate_oracle(input: &str) {
     let env = Env::default();
     let s = String::from_str(&env, input);
-    let got = validate_jurisdiction_code(&s);
+    let got = JurisdictionFlag::validate_jurisdiction_code(&s).is_ok();
 
     let expected = {
-        let bytes = input.as_bytes();
-        bytes.len() == 2 && bytes.iter().all(|b| b.is_ascii_uppercase())
+        // `CC`, or `CC-SSS` with a 1-3 character subdivision, where `CC` is
+        // an assigned country code.
+        let (country, sub) = match input.split_once('-') {
+            Some((country, sub)) => (country.as_bytes(), Some(sub.as_bytes())),
+            None => (input.as_bytes(), None),
+        };
+        country.len() == 2
+            && country.iter().all(u8::is_ascii_uppercase)
+            && is_known_country([country[0], country[1]])
+            && sub.map_or(true, |sub| {
+                (1..=3).contains(&sub.len())
+                    && sub.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
     };
     assert_eq!(
         got, expected,

@@ -235,10 +235,14 @@ impl FlawedPausableConsumer {
 // Table-Driven Test Harness for Mutating & Read-Only Entrypoints
 // ---------------------------------------------------------------------------
 
+/// Return type of the generated `try_*` client methods.
+type TryResult =
+    Result<Result<(), soroban_sdk::ConversionError>, Result<ConsumerError, soroban_sdk::InvokeError>>;
+
 struct MutatingEntrypoint<'a> {
     name: &'static str,
-    call_paused: &'a dyn Fn(&SamplePausableConsumerClient, &Address, &Address, &Address) -> Result<Result<(), ConsumerError>, Result<ConsumerError, soroban_sdk::InvokeError>>,
-    call_unpaused: &'a dyn Fn(&SamplePausableConsumerClient, &Address, &Address, &Address) -> Result<Result<(), ConsumerError>, Result<ConsumerError, soroban_sdk::InvokeError>>,
+    call_paused: &'a dyn Fn(&SamplePausableConsumerClient, &Address, &Address, &Address) -> TryResult,
+    call_unpaused: &'a dyn Fn(&SamplePausableConsumerClient, &Address, &Address, &Address) -> TryResult,
 }
 
 struct ReadOnlyEntrypoint<'a> {
@@ -288,26 +292,26 @@ fn test_table_driven_all_mutating_calls_blocked_when_paused() {
         MutatingEntrypoint {
             name: "record_data",
             call_paused: &|c, a, _, _| {
-                let key = String::from_str(c.env, "test_key");
+                let key = String::from_str(&c.env, "test_key");
                 c.try_record_data(a, &key, &42)
             },
             call_unpaused: &|c, a, _, _| {
-                let key = String::from_str(c.env, "test_key");
+                let key = String::from_str(&c.env, "test_key");
                 c.try_record_data(a, &key, &42)
             },
         },
         MutatingEntrypoint {
             name: "batch_update",
             call_paused: &|c, a, _, _| {
-                let mut keys = Vec::new(c.env);
-                keys.push_back(String::from_str(c.env, "batch_1"));
-                keys.push_back(String::from_str(c.env, "batch_2"));
+                let mut keys = Vec::new(&c.env);
+                keys.push_back(String::from_str(&c.env, "batch_1"));
+                keys.push_back(String::from_str(&c.env, "batch_2"));
                 c.try_batch_update(a, &keys, &99)
             },
             call_unpaused: &|c, a, _, _| {
-                let mut keys = Vec::new(c.env);
-                keys.push_back(String::from_str(c.env, "batch_1"));
-                keys.push_back(String::from_str(c.env, "batch_2"));
+                let mut keys = Vec::new(&c.env);
+                keys.push_back(String::from_str(&c.env, "batch_1"));
+                keys.push_back(String::from_str(&c.env, "batch_2"));
                 c.try_batch_update(a, &keys, &99)
             },
         },
@@ -319,11 +323,11 @@ fn test_table_driven_all_mutating_calls_blocked_when_paused() {
         MutatingEntrypoint {
             name: "update_setting",
             call_paused: &|c, a, _, _| {
-                let s = Symbol::new(c.env, "max_limit");
+                let s = Symbol::new(&c.env, "max_limit");
                 c.try_update_setting(a, &s, &1000)
             },
             call_unpaused: &|c, a, _, _| {
-                let s = Symbol::new(c.env, "max_limit");
+                let s = Symbol::new(&c.env, "max_limit");
                 c.try_update_setting(a, &s, &1000)
             },
         },
@@ -341,7 +345,7 @@ fn test_table_driven_all_mutating_calls_blocked_when_paused() {
         ReadOnlyEntrypoint {
             name: "get_record",
             call_paused: &|c, _| {
-                let key = String::from_str(c.env, "non_existent");
+                let key = String::from_str(&c.env, "non_existent");
                 c.get_record(&key).is_none()
             },
         },
@@ -355,7 +359,7 @@ fn test_table_driven_all_mutating_calls_blocked_when_paused() {
         ReadOnlyEntrypoint {
             name: "get_setting",
             call_paused: &|c, _| {
-                let s = Symbol::new(c.env, "max_limit");
+                let s = Symbol::new(&c.env, "max_limit");
                 c.get_setting(&s).is_none()
             },
         },

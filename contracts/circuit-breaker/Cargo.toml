@@ -16,6 +16,7 @@ compliance-ttl = { workspace = true }
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
+compliance-test-trace = { path = "../../crates/test-trace" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 
 [features]

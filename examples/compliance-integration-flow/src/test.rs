@@ -15,7 +15,7 @@ use circuit_breaker::{CircuitBreaker, CircuitBreakerClient as CircuitBreakerTest
 use compliance_aggregator::{ComplianceAggregator, ComplianceAggregatorClient};
 use jurisdiction_flag::{JurisdictionFlag, JurisdictionFlagClient};
 use multisig_admin::{MultisigAdmin, MultisigAdminClient};
-use policy_engine::{CheckKind, CombineOp, PolicyEngine, PolicyEngineClient as PolicyEngineTestClient};
+use policy_engine::{CheckKind, CombineOp, JurisdictionCheck, PolicyEngine, PolicyEngineClient as PolicyEngineTestClient};
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{vec, Env, String};
 
@@ -44,14 +44,14 @@ fn setup_with_issuer(
     let policy_admin = Address::generate(env);
     let policy_id = env.register(PolicyEngine, ());
     let policy_client = PolicyEngineTestClient::new(env, &policy_id);
-    policy_client.initialize(&policy_admin, &CombineOp::All);
+    policy_client.initialize(&policy_admin, &CombineOp::All, &None);
     let us_codes = vec![env, String::from_str(env, "US")];
     policy_client.add_check(
         &policy_admin,
-        &CheckKind::Jurisdiction {
+        &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: jflag_id.clone(),
             allowed_codes: us_codes,
-        },
+        }),
     );
 
     let agg_admin = Address::generate(env);
@@ -60,6 +60,7 @@ fn setup_with_issuer(
         &agg_admin,
         &None,
         &Some(jflag_id.clone()),
+        &None,
     );
 
     let signer_a = Address::generate(env);
@@ -76,6 +77,7 @@ fn setup_with_issuer(
     AuditLogTestClient::new(env, &audit_id).initialize(&audit_admin);
 
     let audit_source = Address::generate(env);
+    AuditLogTestClient::new(env, &audit_id).add_writer(&audit_admin, &audit_source);
 
     (
         issuer, jflag_id, policy_id, agg_id, multisig_id, breaker_id, audit_id, audit_source,

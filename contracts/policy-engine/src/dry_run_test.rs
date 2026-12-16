@@ -98,13 +98,12 @@ fn test_dry_run_emits_no_events() {
     let (admin, client) = setup_engine(&env, CombineOp::All);
     client.add_check(&admin, &CheckKind::Denylist(DenylistCheck { contract: deny_id.clone() }));
 
-    let before = env.events().all().len();
     client.evaluate_dry_run(&from, &to);
-    assert_eq!(env.events().all().len(), before, "dry run must not emit PolicyResult");
+    assert!(env.events().all().events().is_empty(), "dry run must not emit PolicyResult");
 
     // The same pair through `evaluate` does emit, which proves the check above is meaningful.
     client.evaluate(&from, &to);
-    assert!(env.events().all().len() > before);
+    assert!(!env.events().all().events().is_empty());
 }
 
 #[test]

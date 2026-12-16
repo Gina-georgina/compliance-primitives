@@ -22,7 +22,7 @@ fn setup(env: &Env) -> (Address, Address, ComplianceAggregatorClient<'_>) {
     // Deploy compliance-aggregator with multisig as admin
     let aggregator_id = env.register(ComplianceAggregator, ());
     let aggregator_client = ComplianceAggregatorClient::new(env, &aggregator_id);
-    aggregator_client.initialize(&multisig_id, &None, &None);
+    aggregator_client.initialize(&multisig_id, &None, &None, &None);
 
     (multisig_id, aggregator_id, aggregator_client)
 }

@@ -72,7 +72,7 @@ impl PropOp {
 fn fixed_config() -> ProptestConfig {
     ProptestConfig {
         cases: 128,
-        rng_seed: ProptestRngSeed::Fixed(0xDEAD_BEEF),
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0xDEAD_BEEF),
         ..ProptestConfig::default()
     }
 }
@@ -363,10 +363,11 @@ proptest! {
                 PropOp::ChangeAdmin => {
                     let new_admin = Address::generate(&env);
                     prop_assert!(client
-                        .try_change_admin(&outsider, &new_admin)
+                        .try_propose_admin(&outsider, &new_admin)
                         .is_err());
                     // The legitimate admin can rotate.
-                    client.change_admin(&current_admin, &new_admin);
+                    client.propose_admin(&current_admin, &new_admin);
+                    client.accept_admin(&new_admin);
                     current_admin = new_admin;
                 }
                 PropOp::Check => {}

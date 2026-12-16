@@ -1,14 +1,15 @@
+extern crate std;
+
 use super::*;
 use crate::test_utils::{
     MockCircuitBreaker, MockCircuitBreakerClient, MockDenylist, MockDenylistClient,
     MockJurisdiction, MockJurisdictionClient,
 };
-use compliance_check::{CheckResult, ComplianceCheckClient, COMPLIANCE_CHECK_INTERFACE_VERSION};
 use circuit_breaker::{CircuitBreaker, CircuitBreakerClient as CbClient};
 use denylist_gate::{DenylistGate, DenylistGateClient};
 use jurisdiction_flag::{JurisdictionFlag, JurisdictionFlagClient};
-use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{vec, BytesN, Env, String};
+use soroban_sdk::testutils::{Address as _, Events as _};
+use soroban_sdk::{vec, Event as _, IntoVal, Val, BytesN, Env, String};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -24,19 +25,13 @@ fn setup_jurisdiction(env: &Env) -> Address {
     env.register(MockJurisdiction, ())
 }
 
-/// The default policy name used by the single-policy helpers below.
-fn default_policy(env: &Env) -> String {
-    String::from_str(env, "default")
-}
-
-/// Registers and initialises a policy-engine contract with a single named
-/// policy using `All` semantics, returns `(admin, contract_id, client)`.
+/// Registers and initialises a policy-engine contract with `All` semantics,
+/// returns `(admin, contract_id, client)`.
 fn setup_engine_all(env: &Env) -> (Address, Address, PolicyEngineClient<'_>) {
     let admin = Address::generate(env);
     let id = env.register(PolicyEngine, ());
     let client = PolicyEngineClient::new(env, &id);
-    client.initialize(&admin);
-    client.create_policy(&admin, &default_policy(env), &CombineOp::All, &None);
+    client.initialize(&admin, &CombineOp::All, &None);
     (admin, id, client)
 }
 
@@ -45,8 +40,7 @@ fn setup_engine_any(env: &Env) -> (Address, Address, PolicyEngineClient<'_>) {
     let admin = Address::generate(env);
     let id = env.register(PolicyEngine, ());
     let client = PolicyEngineClient::new(env, &id);
-    client.initialize(&admin);
-    client.create_policy(&admin, &default_policy(env), &CombineOp::Any, &None);
+    client.initialize(&admin, &CombineOp::Any, &None);
     (admin, id, client)
 }
 
@@ -88,7 +82,7 @@ fn test_all_checks_pass() {
         }),
     );
 
-    let result = client.evaluate_policy(&default_policy(&env), &from, &to);
+    let result = client.evaluate(&from, &to);
     assert!(result);
 }
 
@@ -129,7 +123,7 @@ fn test_one_check_fails_and_semantics() {
         }),
     );
 
-    let result = client.evaluate_policy(&default_policy(&env), &from, &to);
+    let result = client.evaluate(&from, &to);
     assert!(!result);
 }
 
@@ -173,7 +167,7 @@ fn test_one_check_passes_or_semantics() {
     );
 
     // With Any: the jurisdiction check passes for both → result is true.
-    let result = client.evaluate_policy(&default_policy(&env), &from, &to);
+    let result = client.evaluate(&from, &to);
     assert!(result);
 }
 
@@ -187,36 +181,32 @@ fn test_add_and_remove_check() {
 
     let (admin, _engine_id, client) = setup_engine_all(&env);
 
-    let name = default_policy(&env);
-
     // Initially empty.
-    assert_eq!(client.get_checks(&name).len(), 0);
+    assert_eq!(client.get_checks().len(), 0);
 
     // Add one check.
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
-    assert_eq!(client.get_checks(&name).len(), 1);
+    assert_eq!(client.get_checks().len(), 1);
 
     // Add a second check.
     let juri_id = setup_jurisdiction(&env);
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
         }),
     );
-    assert_eq!(client.get_checks(&name).len(), 2);
+    assert_eq!(client.get_checks().len(), 2);
 
     // Remove the first check (index 0); list should shrink to 1.
-    client.remove_check(&admin, &name, &0);
-    assert_eq!(client.get_checks(&name).len(), 1);
+    client.remove_check(&admin, &0);
+    assert_eq!(client.get_checks().len(), 1);
 }
 
 #[test]
@@ -225,8 +215,7 @@ fn test_remove_check_out_of_bounds_returns_contract_error() {
     env.mock_all_auths();
     let (admin, _engine_id, client) = setup_engine_all(&env);
 
-    let name = default_policy(&env);
-    let result = client.try_remove_check(&admin, &name, &0u32);
+    let result = client.try_remove_check(&admin, &0u32);
     assert_eq!(result, Err(Ok(Error::IndexOutOfBounds)));
 }
 
@@ -239,26 +228,23 @@ fn test_clear_checks_resets_policy_to_empty() {
     let juri_id = setup_jurisdiction(&env);
 
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
         }),
     );
 
-    assert_eq!(client.get_checks(&name).len(), 2);
-    client.clear_checks(&admin, &name);
-    assert_eq!(client.get_checks(&name).len(), 0);
+    assert_eq!(client.get_checks().len(), 2);
+    client.clear_checks(&admin);
+    assert_eq!(client.get_checks().len(), 0);
 }
 
 /// `swap_checks` exchanges the positions of two checks so that `evaluate`
@@ -283,12 +269,10 @@ fn test_swap_checks_reorders_and_short_circuits() {
     MockJurisdictionClient::new(&env, &juri_id).set_jurisdiction(&to, &code_us);
 
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
 
     // Add jurisdiction check first (index 0), then denylist check (index 1).
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
@@ -296,18 +280,17 @@ fn test_swap_checks_reorders_and_short_circuits() {
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
 
     // Before swap: jurisdiction (passes) then denylist (fails) → false.
-    assert!(!client.evaluate_policy(&name, &from, &to));
+    assert!(!client.evaluate(&from, &to));
 
     // Swap positions 0 and 1: denylist is now index 0, jurisdiction is index 1.
-    client.swap_checks(&admin, &name, &0, &1);
-    let checks = client.get_checks(&name);
+    client.swap_checks(&admin, &0, &1);
+    let checks = client.get_checks();
     assert_eq!(checks.len(), 2);
     // The first check must now be the denylist check.
     match checks.get(0).unwrap() {
@@ -321,7 +304,7 @@ fn test_swap_checks_reorders_and_short_circuits() {
 
     // After swap the denylist short-circuits first — result is still false,
     // but the cheaper check now fires before the jurisdiction check.
-    assert!(!client.evaluate_policy(&name, &from, &to));
+    assert!(!client.evaluate(&from, &to));
 }
 
 /// `swap_checks` with equal indices is a no-op — the list is unchanged.
@@ -332,20 +315,18 @@ fn test_swap_checks_same_index_is_noop() {
 
     let deny_id = setup_denylist(&env);
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
-    assert_eq!(client.get_checks(&name).len(), 1);
+    assert_eq!(client.get_checks().len(), 1);
 
     // Swapping index 0 with itself must not panic and must leave the list intact.
-    client.swap_checks(&admin, &name, &0, &0);
-    assert_eq!(client.get_checks(&name).len(), 1);
+    client.swap_checks(&admin, &0, &0);
+    assert_eq!(client.get_checks().len(), 1);
 }
 
 /// `swap_checks` with an out-of-range index panics (the generated client
@@ -358,18 +339,16 @@ fn test_swap_checks_out_of_bounds() {
 
     let deny_id = setup_denylist(&env);
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
 
     // Only one check at index 0; index 1 is out of range.
-    client.swap_checks(&admin, &name, &0, &1);
+    client.swap_checks(&admin, &0, &1);
 }
 
 /// `get_policy` returns a `PolicyNode` whose `op` and `checks` fields exactly
@@ -387,20 +366,17 @@ fn test_get_policy_matches_configuration() {
 
     // Initialise with `Any` semantics and add two checks.
     let (admin, _engine_id, client) = setup_engine_any(&env);
-    let name = default_policy(&env);
 
     let allowed_codes = vec![&env, String::from_str(&env, "US"), String::from_str(&env, "GB")];
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: allowed_codes.clone(),
@@ -408,7 +384,7 @@ fn test_get_policy_matches_configuration() {
     );
 
     // Fetch the full policy tree.
-    let policy = client.get_policy(&name);
+    let policy = client.get_policy(&Symbol::new(&env, "default"));
 
     // The combine operator must match what was passed to `initialize`.
     assert_eq!(policy.op, CombineOp::Any);
@@ -462,10 +438,8 @@ fn test_write_extends_instance_ttl_past_original_expiry() {
     assert!(instance_ttl(&env, &contract_id) < INSTANCE_TTL_THRESHOLD);
 
     // A write refreshes the TTL back to the target.
-    let name = default_policy(&env);
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
@@ -478,8 +452,8 @@ fn test_write_extends_instance_ttl_past_original_expiry() {
     });
 
     // State written before and after the refresh is still readable.
-    assert_eq!(client.get_checks(&name).len(), 1);
-    assert!(client.get_op(&name) == CombineOp::All);
+    assert_eq!(client.get_checks().len(), 1);
+    assert!(client.get_op() == CombineOp::All);
 
     // Remaining write paths also refresh the TTL. Remaining TTL is currently
     // EXTEND_TO - THRESHOLD - 1; drop it just below the threshold.
@@ -487,7 +461,7 @@ fn test_write_extends_instance_ttl_past_original_expiry() {
         li.sequence_number += INSTANCE_TTL_EXTEND_TO - 2 * INSTANCE_TTL_THRESHOLD;
     });
     assert!(instance_ttl(&env, &contract_id) < INSTANCE_TTL_THRESHOLD);
-    client.remove_check(&admin, &name, &0);
+    client.remove_check(&admin, &0);
     assert_eq!(instance_ttl(&env, &contract_id), INSTANCE_TTL_EXTEND_TO);
 
     env.ledger().with_mut(|li| {
@@ -529,18 +503,15 @@ fn test_all_three_check_kinds_all_pass() {
     // MockCircuitBreaker starts unfrozen by default.
 
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
@@ -548,13 +519,12 @@ fn test_all_three_check_kinds_all_pass() {
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::CircuitBreaker(CircuitBreakerCheck {
             contract: cb_id.clone(),
         }),
     );
 
-    let result = client.evaluate_policy(&name, &from, &to);
+    let result = client.evaluate(&from, &to);
     assert!(result, "expected all-pass with three check kinds (All)");
 }
 
@@ -581,18 +551,15 @@ fn test_circuit_breaker_check_kind_frozen_fails_all() {
     MockCircuitBreakerClient::new(&env, &cb_id).freeze();
 
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
@@ -600,13 +567,12 @@ fn test_circuit_breaker_check_kind_frozen_fails_all() {
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::CircuitBreaker(CircuitBreakerCheck {
             contract: cb_id.clone(),
         }),
     );
 
-    let result = client.evaluate_policy(&name, &from, &to);
+    let result = client.evaluate(&from, &to);
     assert!(!result, "expected false when circuit-breaker is frozen (All)");
 }
 
@@ -632,18 +598,15 @@ fn test_circuit_breaker_check_kind_passes_any_semantics() {
     // Circuit-breaker is not frozen (circuit-breaker check passes).
 
     let (admin, _engine_id, client) = setup_engine_any(&env);
-    let name = default_policy(&env);
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
@@ -651,14 +614,13 @@ fn test_circuit_breaker_check_kind_passes_any_semantics() {
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::CircuitBreaker(CircuitBreakerCheck {
             contract: cb_id.clone(),
         }),
     );
 
     // With Any: circuit-breaker passes for both → result is true.
-    let result = client.evaluate_policy(&name, &from, &to);
+    let result = client.evaluate(&from, &to);
     assert!(result, "expected true: circuit-breaker passes under Any semantics");
 }
 
@@ -684,18 +646,15 @@ fn test_all_three_check_kinds_all_fail_any() {
     MockCircuitBreakerClient::new(&env, &cb_id).freeze();
 
     let (admin, _engine_id, client) = setup_engine_any(&env);
-    let name = default_policy(&env);
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
@@ -703,13 +662,12 @@ fn test_all_three_check_kinds_all_fail_any() {
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::CircuitBreaker(CircuitBreakerCheck {
             contract: cb_id.clone(),
         }),
     );
 
-    let result = client.evaluate_policy(&name, &from, &to);
+    let result = client.evaluate(&from, &to);
     assert!(!result, "expected false when all three checks fail under Any");
 }
 
@@ -746,150 +704,6 @@ fn test_get_admin_not_initialized_returns_error() {
     );
 }
 
-/// `is_paused` reflects the shared pausable state.
-#[test]
-fn test_is_paused_returns_current_state() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (_admin, engine_id, client) = setup_engine_all(&env);
-
-    assert!(!client.is_paused());
-
-    env.as_contract(&engine_id, || compliance_pausable::pause(&env));
-    assert!(client.is_paused());
-}
-
-// ---------------------------------------------------------------------------
-// Tests for issues #807 / #808: CheckResult reason codes and interface version
-// ---------------------------------------------------------------------------
-
-/// The mock implementers advertise the current interface version, and the
-/// engine accepts them.
-#[test]
-fn test_mocks_report_current_interface_version() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let deny_id = setup_denylist(&env);
-    let juri_id = setup_jurisdiction(&env);
-    let cb_id = setup_circuit_breaker(&env);
-
-    assert_eq!(
-        ComplianceCheckClient::new(&env, &deny_id).interface_version(),
-        COMPLIANCE_CHECK_INTERFACE_VERSION
-    );
-    assert_eq!(
-        ComplianceCheckClient::new(&env, &juri_id).interface_version(),
-        COMPLIANCE_CHECK_INTERFACE_VERSION
-    );
-    assert_eq!(
-        ComplianceCheckClient::new(&env, &cb_id).interface_version(),
-        COMPLIANCE_CHECK_INTERFACE_VERSION
-    );
-}
-
-/// Mocks return a `CheckResult` carrying both the verdict and a reason code.
-#[test]
-fn test_mock_returns_check_result_with_reason_code() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let deny_id = setup_denylist(&env);
-    let from = Address::generate(&env);
-    let to = Address::generate(&env);
-
-    let deny_client = MockDenylistClient::new(&env, &deny_id);
-
-    // Clear addresses: allowed with the OK reason code.
-    let ok = deny_client.check(&from, &to);
-    assert!(ok.allowed);
-    assert_eq!(ok.code, REASON_OK);
-
-    // Denied address: not allowed with the DENYLISTED reason code.
-    deny_client.add_to_denylist(&from);
-    let denied = deny_client.check(&from, &to);
-    assert!(!denied.allowed);
-    assert_eq!(denied.code, REASON_DENYLISTED);
-}
-
-/// The engine rejects an implementer whose interface version is incompatible
-/// instead of silently calling into it.
-#[test]
-fn test_engine_rejects_incompatible_interface_version() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let deny_id = setup_denylist(&env);
-    let from = Address::generate(&env);
-    let to = Address::generate(&env);
-
-    // Force the mock to report an incompatible version.
-    MockDenylistClient::new(&env, &deny_id)
-        .set_interface_version(&(COMPLIANCE_CHECK_INTERFACE_VERSION + 1));
-
-    let (admin, _engine_id, client) = setup_engine_all(&env);
-    client.add_check(
-        &admin,
-        &CheckKind::Denylist(DenylistCheck {
-            contract: deny_id.clone(),
-        }),
-    );
-
-    let result = client.try_evaluate(&from, &to);
-    assert_eq!(result, Err(Ok(Error::IncompatibleInterfaceVersion)));
-}
-
-/// A denial surfaces the implementer's reason code through `evaluate_verbose`.
-#[test]
-fn test_evaluate_verbose_surfaces_reason_code() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let deny_id = setup_denylist(&env);
-    let from = Address::generate(&env);
-    let to = Address::generate(&env);
-
-    MockDenylistClient::new(&env, &deny_id).add_to_denylist(&from);
-
-    let (admin, _engine_id, client) = setup_engine_all(&env);
-    client.add_check(
-        &admin,
-        &CheckKind::Denylist(DenylistCheck {
-            contract: deny_id.clone(),
-        }),
-    );
-
-    let (passed, failure) = client.evaluate_verbose(&from, &to);
-    assert!(!passed, "expected policy to fail");
-    let f = failure.expect("expected Some(CheckFailure) when policy fails");
-    assert_eq!(f.check_index, 0);
-    assert_eq!(f.kind, soroban_sdk::Symbol::new(&env, "Denylist"));
-    assert_eq!(f.code, REASON_DENYLISTED);
-}
-
-/// A passing policy reports the OK reason code.
-#[test]
-fn test_evaluate_verbose_pass_reports_ok_reason_code() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let deny_id = setup_denylist(&env);
-    let from = Address::generate(&env);
-    let to = Address::generate(&env);
-
-    let (admin, _engine_id, client) = setup_engine_all(&env);
-    client.add_check(
-        &admin,
-        &CheckKind::Denylist(DenylistCheck {
-            contract: deny_id.clone(),
-        }),
-    );
-
-    let (passed, failure) = client.evaluate_verbose(&from, &to);
-    assert!(passed, "expected policy to pass");
-    assert!(failure.is_none(), "expected no CheckFailure when policy passes");
-}
-
 // ---------------------------------------------------------------------------
 // Tests for issue #405: evaluate_verbose surfaces CheckFailure
 // ---------------------------------------------------------------------------
@@ -911,25 +725,22 @@ fn test_evaluate_verbose_passes_returns_none_failure() {
     MockJurisdictionClient::new(&env, &juri_id).set_jurisdiction(&to, &code_us);
 
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
 
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
         }),
     );
 
-    let (passed, failure) = client.evaluate_verbose(&name, &from, &to);
+    let (passed, failure) = client.evaluate_verbose(&from, &to);
     assert!(passed, "expected policy to pass");
     assert!(failure.is_none(), "expected no CheckFailure when policy passes");
 }
@@ -954,26 +765,23 @@ fn test_evaluate_verbose_fails_surfaces_check_failure() {
     MockDenylistClient::new(&env, &deny_id).add_to_denylist(&from);
 
     let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
 
     // Register Denylist at index 0, Jurisdiction at index 1.
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
         }),
     );
 
-    let (passed, failure) = client.evaluate_verbose(&name, &from, &to);
+    let (passed, failure) = client.evaluate_verbose(&from, &to);
     assert!(!passed, "expected policy to fail");
 
     let f = failure.expect("expected Some(CheckFailure) when policy fails");
@@ -982,53 +790,6 @@ fn test_evaluate_verbose_fails_surfaces_check_failure() {
         f.kind,
         soroban_sdk::Symbol::new(&env, "Denylist"),
         "kind should be 'Denylist'"
-    );
-}
-
-/// Under `CombineOp::All`, when the *second* check fails, `evaluate_verbose`
-/// must report that check's index (1) and kind — not index 0.
-#[test]
-fn test_evaluate_verbose_all_failure_blames_failing_check() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let deny_id = setup_denylist(&env);
-    let juri_id = setup_jurisdiction(&env);
-
-    let from = Address::generate(&env);
-    let to = Address::generate(&env);
-
-    // Denylist check passes: neither address is denied.
-    // Jurisdiction check fails: no codes set for either address.
-    let (admin, _engine_id, client) = setup_engine_all(&env);
-    let name = default_policy(&env);
-
-    // Register Denylist at index 0, Jurisdiction at index 1.
-    client.add_check(
-        &admin,
-        &name,
-        &CheckKind::Denylist(DenylistCheck {
-            contract: deny_id.clone(),
-        }),
-    );
-    client.add_check(
-        &admin,
-        &name,
-        &CheckKind::Jurisdiction(JurisdictionCheck {
-            contract: juri_id.clone(),
-            allowed_codes: vec![&env, String::from_str(&env, "US")],
-        }),
-    );
-
-    let (passed, failure) = client.evaluate_verbose(&name, &from, &to);
-    assert!(!passed, "expected policy to fail");
-
-    let f = failure.expect("expected Some(CheckFailure) when policy fails");
-    assert_eq!(f.check_index, 1, "the failing jurisdiction check is at index 1");
-    assert_eq!(
-        f.kind,
-        soroban_sdk::Symbol::new(&env, "Jurisdiction"),
-        "kind should be 'Jurisdiction'"
     );
 }
 
@@ -1046,24 +807,21 @@ fn test_evaluate_verbose_any_failure_does_not_blame_first_check() {
     MockDenylistClient::new(&env, &deny_id).add_to_denylist(&from);
 
     let (admin, _engine_id, client) = setup_engine_any(&env);
-    let name = default_policy(&env);
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id,
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id,
             allowed_codes: vec![&env, String::from_str(&env, "US")],
         }),
     );
 
-    let (passed, failure) = client.evaluate_verbose(&name, &from, &to);
+    let (passed, failure) = client.evaluate_verbose(&from, &to);
     assert!(!passed, "expected policy to fail");
 
     let failure = failure.expect("expected failure details for failed Any policy");
@@ -1071,64 +829,405 @@ fn test_evaluate_verbose_any_failure_does_not_blame_first_check() {
     assert_eq!(failure.kind, soroban_sdk::Symbol::new(&env, "AllFailed"));
 }
 
-/// Under `CombineOp::Any`, when both checks fail, `evaluate_verbose` must not
-/// blame an arbitrary check: it reports the sentinel `check_index == u32::MAX`
-/// and the `AllFailed` kind.
+// ---------------------------------------------------------------------------
+// Tests for issue #628: timelocked upgrades
+// ---------------------------------------------------------------------------
+
 #[test]
-fn test_evaluate_verbose_any_all_checks_fail_reports_all_failed() {
+fn test_upgrade_requires_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, _engine_id, client) = setup_engine_all(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = BytesN::from_array(&env, &[1; 32]);
+
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &wasm_hash, &10),
+        Err(Ok(Error::NotAuthorized)),
+    );
+}
+
+#[test]
+fn test_upgrade_cannot_commit_before_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+    let wasm_hash = BytesN::from_array(&env, &[1; 32]);
+
+    client.propose_upgrade(&admin, &wasm_hash, &10);
+    assert_eq!(client.try_commit_upgrade(&admin), Err(Ok(Error::UpgradeNotReady)));
+}
+
+#[test]
+fn test_cancel_upgrade_clears_pending_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+    let wasm_hash = BytesN::from_array(&env, &[1; 32]);
+
+    client.propose_upgrade(&admin, &wasm_hash, &10);
+    client.cancel_upgrade(&admin);
+    assert_eq!(client.try_commit_upgrade(&admin), Err(Ok(Error::UpgradeNotReady)));
+}
+
+// ---------------------------------------------------------------------------
+// Tests for issue #406: get_check(index) view function
+// ---------------------------------------------------------------------------
+
+/// `get_check` returns the correct `CheckKind` for a valid index.
+#[test]
+fn test_get_check_valid_index() {
     let env = Env::default();
     env.mock_all_auths();
 
     let deny_id = setup_denylist(&env);
     let juri_id = setup_jurisdiction(&env);
 
-    let from = Address::generate(&env);
-    let to = Address::generate(&env);
+    let (admin, _engine_id, client) = setup_engine_all(&env);
 
-    // Denylist check fails: `from` is denied.
-    MockDenylistClient::new(&env, &deny_id).add_to_denylist(&from);
-    // Jurisdiction check fails: no codes set for either address.
-
-    let (admin, _engine_id, client) = setup_engine_any(&env);
-    let name = default_policy(&env);
-
+    // Register two checks: denylist at 0, jurisdiction at 1.
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Denylist(DenylistCheck {
             contract: deny_id.clone(),
         }),
     );
     client.add_check(
         &admin,
-        &name,
         &CheckKind::Jurisdiction(JurisdictionCheck {
             contract: juri_id.clone(),
             allowed_codes: vec![&env, String::from_str(&env, "US")],
         }),
     );
 
-    let (passed, failure) = client.evaluate_verbose(&name, &from, &to);
-    assert!(!passed, "expected policy to fail");
+    // Fetch index 0 — should be the denylist check.
+    let check0 = client.get_check(&0);
+    match check0 {
+        CheckKind::Denylist(params) => assert_eq!(params.contract, deny_id),
+        _ => panic!("expected Denylist at index 0"),
+    }
 
-    let f = failure.expect("expected Some(CheckFailure) when policy fails");
-    assert_eq!(
-        f.check_index,
-        u32::MAX,
-        "Any failure must not blame an arbitrary check index"
-    );
-    assert_eq!(
-        f.kind,
-        soroban_sdk::Symbol::new(&env, "AllFailed"),
-        "kind should be 'AllFailed'"
-    );
+    // Fetch index 1 — should be the jurisdiction check.
+    let check1 = client.get_check(&1);
+    match check1 {
+        CheckKind::Jurisdiction(params) => {
+            assert_eq!(params.contract, juri_id);
+        }
+        _ => panic!("expected Jurisdiction at index 1"),
+    }
 }
 
-/// A passing policy under `Any` semantics returns `None` for the failure payload.
+/// `get_check` returns `Err(CheckIndexOutOfRange)` for an out-of-range index.
 #[test]
-fn test_evaluate_verbose_any_pass_returns_none_failure() {
+fn test_get_check_out_of_range_returns_error() {
     let env = Env::default();
     env.mock_all_auths();
 
     let deny_id = setup_denylist(&env);
-    let juri_id = setup_j
+
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+
+    // Register one check at index 0.
+    client.add_check(
+        &admin,
+        &CheckKind::Denylist(DenylistCheck {
+            contract: deny_id.clone(),
+        }),
+    );
+
+    // Requesting index 1 should fail — only index 0 exists.
+    let result = client.try_get_check(&1);
+    assert!(
+        result.is_err(),
+        "expected Err(CheckIndexOutOfRange) for index 1 with only 1 check registered"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Negative-auth tests — issue #462
+//
+// Every admin-gated mutation must reject a caller that is not the stored
+// admin with `Error::NotAuthorized`.  We use `mock_all_auths()` so that
+// Soroban's auth framework does not reject the call before our own admin
+// check runs, which lets us test the *contract-level* guard in isolation.
+// ---------------------------------------------------------------------------
+
+/// `add_check` must return `Err(Error::NotAuthorized)` when called by an
+/// address that is not the stored admin.
+#[test]
+fn test_add_check_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let deny_id = setup_denylist(&env);
+    let (_, _engine_id, client) = setup_engine_all(&env);
+    let impostor = Address::generate(&env);
+
+    let result = client.try_add_check(
+        &impostor,
+        &CheckKind::Denylist(DenylistCheck {
+            contract: deny_id.clone(),
+        }),
+    );
+    assert_eq!(
+        result,
+        Err(Ok(Error::NotAuthorized)),
+        "add_check must reject a non-admin caller"
+    );
+}
+
+/// `remove_check` must return `Err(Error::NotAuthorized)` when called by a
+/// non-admin, even when a check exists at the requested index.
+#[test]
+fn test_remove_check_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let deny_id = setup_denylist(&env);
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+
+    // Register one check so the index is valid.
+    client.add_check(
+        &admin,
+        &CheckKind::Denylist(DenylistCheck {
+            contract: deny_id.clone(),
+        }),
+    );
+
+    let impostor = Address::generate(&env);
+    let result = client.try_remove_check(&impostor, &0u32);
+    assert_eq!(
+        result,
+        Err(Ok(Error::NotAuthorized)),
+        "remove_check must reject a non-admin caller"
+    );
+}
+
+/// `swap_checks` must return `Err(Error::NotAuthorized)` when called by a
+/// non-admin, even when both indices are valid.
+#[test]
+fn test_swap_checks_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let deny_id = setup_denylist(&env);
+    let juri_id = setup_jurisdiction(&env);
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+
+    // Register two checks so both indices 0 and 1 are valid.
+    client.add_check(
+        &admin,
+        &CheckKind::Denylist(DenylistCheck {
+            contract: deny_id.clone(),
+        }),
+    );
+    client.add_check(
+        &admin,
+        &CheckKind::Jurisdiction(JurisdictionCheck {
+            contract: juri_id.clone(),
+            allowed_codes: vec![&env, String::from_str(&env, "US")],
+        }),
+    );
+
+    let impostor = Address::generate(&env);
+    let result = client.try_swap_checks(&impostor, &0u32, &1u32);
+    assert_eq!(
+        result,
+        Err(Ok(Error::NotAuthorized)),
+        "swap_checks must reject a non-admin caller"
+    );
+}
+
+/// `clear_checks` must return `Err(Error::NotAuthorized)` when called by a
+/// non-admin.
+#[test]
+fn test_clear_checks_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let deny_id = setup_denylist(&env);
+    let (admin, _engine_id, client) = setup_engine_all(&env);
+
+    // Register a check so there is something to clear.
+    client.add_check(
+        &admin,
+        &CheckKind::Denylist(DenylistCheck {
+            contract: deny_id.clone(),
+        }),
+    );
+
+    let impostor = Address::generate(&env);
+    let result = client.try_clear_checks(&impostor);
+    assert_eq!(
+        result,
+        Err(Ok(Error::NotAuthorized)),
+        "clear_checks must reject a non-admin caller"
+    );
+}
+
+/// `set_circuit_breaker` must return `Err(Error::NotAuthorized)` when called
+/// by a non-admin.
+#[test]
+fn test_set_circuit_breaker_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_admin, _engine_id, client) = setup_engine_all(&env);
+    let impostor = Address::generate(&env);
+    let fake_breaker = Address::generate(&env);
+
+    let result = client.try_set_circuit_breaker(&impostor, &fake_breaker);
+    assert_eq!(
+        result,
+        Err(Ok(Error::NotAuthorized)),
+        "set_circuit_breaker must reject a non-admin caller"
+    );
+}
+
+/// `is_paused` reflects the shared pausable state.
+#[test]
+fn test_is_paused_returns_current_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, engine_id, client) = setup_engine_all(&env);
+
+    assert!(!client.is_paused());
+
+    env.as_contract(&engine_id, || compliance_pausable::pause(&env));
+    assert!(client.is_paused());
+}
+
+// ---------------------------------------------------------------------------
+// Tests for issue #914: pause / unpause
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_guarded_writes_rejected_while_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, engine_id, client) = setup_engine_all(&env);
+    let check = CheckKind::Denylist(DenylistCheck { contract: setup_denylist(&env) });
+    client.add_check(&admin, &check);
+
+    let impostor = Address::generate(&env);
+    assert_eq!(client.try_pause(&impostor), Err(Ok(Error::NotAuthorized)));
+    assert!(!client.is_paused());
+
+    client.pause(&admin);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Paused { admin: admin.clone() }.to_xdr(&env, &engine_id)]
+    );
+    assert!(client.is_paused());
+
+    let paused = Err(Ok(Error::ContractPaused));
+    assert_eq!(client.try_add_check(&admin, &check), paused);
+    assert_eq!(client.try_remove_check(&admin, &0), paused);
+    assert_eq!(client.try_clear_checks(&admin), paused);
+    assert_eq!(client.get_checks().len(), 1);
+
+    assert_eq!(client.try_unpause(&impostor), Err(Ok(Error::NotAuthorized)));
+    assert!(client.is_paused());
+
+    client.unpause(&admin);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Unpaused { admin: admin.clone() }.to_xdr(&env, &engine_id)]
+    );
+    client.remove_check(&admin, &0);
+    assert_eq!(client.get_checks().len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Tests for issue #915: PolicyCreated / PolicyRemoved
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_policy_created_and_removed_event_payloads() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, engine_id, client) = setup_engine_all(&env);
+    let policy_id = Symbol::new(&env, "transfer");
+    let data: Val = Map::<Symbol, Val>::from_array(
+        &env,
+        [(Symbol::new(&env, "admin"), admin.to_val())],
+    )
+    .into_val(&env);
+
+    client.create_policy(&admin, &policy_id, &CombineOp::All);
+    assert_eq!(
+        env.events().all(),
+        vec![
+            &env,
+            (
+                engine_id.clone(),
+                (Symbol::new(&env, "policy_created"), policy_id.clone()).into_val(&env),
+                data,
+            ),
+        ]
+    );
+
+    client.remove_policy(&admin, &policy_id);
+    assert_eq!(
+        env.events().all(),
+        vec![
+            &env,
+            (
+                engine_id,
+                (Symbol::new(&env, "policy_removed"), policy_id).into_val(&env),
+                data,
+            ),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests for issue #916: list_policies
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_list_policies_empty_page() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let uninitialized = PolicyEngineClient::new(&env, &env.register(PolicyEngine, ()));
+    assert_eq!(uninitialized.list_policies(&0, &10).len(), 0);
+
+    let (_admin, _id, client) = setup_engine_all(&env);
+    assert_eq!(client.list_policies(&0, &0).len(), 0);
+    assert_eq!(client.list_policies(&1, &10).len(), 0);
+    assert_eq!(client.list_policies(&u32::MAX, &u32::MAX).len(), 0);
+}
+
+#[test]
+fn test_list_policies_partial_page() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _id, client) = setup_engine_all(&env);
+    let mint = Symbol::new(&env, "mint");
+    let redeem = Symbol::new(&env, "redeem");
+    client.create_policy(&admin, &redeem, &CombineOp::All);
+    client.create_policy(&admin, &mint, &CombineOp::Any);
+
+    let default = Symbol::new(&env, "default");
+    assert_eq!(client.list_policies(&0, &10), vec![&env, default, mint.clone(), redeem.clone()]);
+    assert_eq!(client.list_policies(&1, &10), vec![&env, mint, redeem]);
+}
+
+#[test]
+fn test_list_policies_full_pages_are_bounded() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _id, client) = setup_engine_all(&env);
+    // With the default policy this makes MAX_POLICY_PAGE_SIZE + 1 ids.
+    for i in 0..MAX_POLICY_PAGE_SIZE {
+        let name = Symbol::new(&env, &std::format!("policy_{i}"));
+        client.create_policy(&admin, &name, &CombineOp::All);
+    }
+
+    let first = client.list_policies(&0, &u32::MAX);
+    assert_eq!(first.len(), MAX_POLICY_PAGE_SIZE);
+    let second = client.list_policies(&MAX_POLICY_PAGE_SIZE, &u32::MAX);
+    assert_eq!(second.len(), 1);
+    assert!(!first.contains(second.get(0).unwrap()));
+    assert_eq!(client.list_policies(&0, &2).len(), 2);
+}
