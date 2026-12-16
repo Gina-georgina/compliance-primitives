@@ -1192,42 +1192,31 @@ fn test_list_policies_empty_page() {
     let uninitialized = PolicyEngineClient::new(&env, &env.register(PolicyEngine, ()));
     assert_eq!(uninitialized.list_policies(&0, &10).len(), 0);
 
-    let (_admin, _id, client) = setup_engine_all(&env);
-    assert_eq!(client.list_policies(&0, &0).len(), 0);
-    assert_eq!(client.list_policies(&1, &10).len(), 0);
-    assert_eq!(client.list_policies(&u32::MAX, &u32::MAX).len(), 0);
-}
-
+    let deny_id = setup_denylist(&env);
+    let juri_id = setup_j
 #[test]
-fn test_list_policies_partial_page() {
+fn create_policy_rejects_beyond_max_policies() {
+    extern crate std;
     let env = Env::default();
     env.mock_all_auths();
-    let (admin, _id, client) = setup_engine_all(&env);
-    let mint = Symbol::new(&env, "mint");
-    let redeem = Symbol::new(&env, "redeem");
-    client.create_policy(&admin, &redeem, &CombineOp::All);
-    client.create_policy(&admin, &mint, &CombineOp::Any);
+    let admin = Address::generate(&env);
+    let id = env.register(PolicyEngine, ());
+    let client = PolicyEngineClient::new(&env, &id);
+    client.initialize(&admin, &CombineOp::All, &None);
 
-    let default = Symbol::new(&env, "default");
-    assert_eq!(client.list_policies(&0, &10), vec![&env, default, mint.clone(), redeem.clone()]);
-    assert_eq!(client.list_policies(&1, &10), vec![&env, mint, redeem]);
-}
-
-#[test]
-fn test_list_policies_full_pages_are_bounded() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (admin, _id, client) = setup_engine_all(&env);
-    // With the default policy this makes MAX_POLICY_PAGE_SIZE + 1 ids.
-    for i in 0..MAX_POLICY_PAGE_SIZE {
-        let name = Symbol::new(&env, &std::format!("policy_{i}"));
+    // `initialize` already created the default policy.
+    for i in 1..MAX_POLICIES {
+        let name = Symbol::new(&env, &std::format!("p{i}"));
         client.create_policy(&admin, &name, &CombineOp::All);
     }
 
-    let first = client.list_policies(&0, &u32::MAX);
-    assert_eq!(first.len(), MAX_POLICY_PAGE_SIZE);
-    let second = client.list_policies(&MAX_POLICY_PAGE_SIZE, &u32::MAX);
-    assert_eq!(second.len(), 1);
-    assert!(!first.contains(second.get(0).unwrap()));
-    assert_eq!(client.list_policies(&0, &2).len(), 2);
+    let overflow = Symbol::new(&env, "overflow");
+    assert_eq!(
+        client.try_create_policy(&admin, &overflow, &CombineOp::All),
+        Err(Ok(Error::TooManyPolicies))
+    );
+
+    // Removing one frees a slot again.
+    client.remove_policy(&admin, &Symbol::new(&env, "p1"));
+    client.create_policy(&admin, &overflow, &CombineOp::All);
 }

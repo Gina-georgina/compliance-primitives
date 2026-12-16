@@ -30,6 +30,13 @@ memory = 37138
 cpu = 1
 memory = 1
 
+# evaluate_policy on a named policy filled to MAX_CHECKS (16) passing
+# denylist checks: worst case, every check runs for both parties. Measured by
+# `cargo test -p policy-engine bench_evaluate_policy_max_checks -- --nocapture`.
+[policy-engine.evaluate_policy_max_checks]
+cpu = 1
+memory = 1
+
 # check_address with both denylist-gate and jurisdiction-flag registered
 # (two downstream cross-contract calls). Measured by
 # `cargo test -p compliance-aggregator budget_regression -- --nocapture`.

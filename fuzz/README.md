@@ -18,6 +18,7 @@ This repo has two fuzzing layers:
 | `jurisdiction_set_get_sequences`               | `contracts/jurisdiction-flag/src/fuzz.rs` (`fuzz_jurisdiction_set_get_sequences`) |
 | `jurisdiction_multicode_add_remove_sequences`  | `contracts/jurisdiction-flag/src/fuzz.rs` (`fuzz_jurisdiction_multicode_add_remove_sequences`) |
 | `circuit_breaker_guardian_sequences`           | `contracts/circuit-breaker/src/fuzz.rs` (`fuzz_circuit_breaker_guardian_sequences`) |
+| `policy_engine_named_policy_sequences`         | none (libFuzzer only; covers the named-policy API)            |
 
 Setup (once):
 
@@ -33,6 +34,7 @@ cargo +nightly fuzz run denylist_gate_sequences -- -runs=1000
 cargo +nightly fuzz run jurisdiction_set_get_sequences -- -runs=1000
 cargo +nightly fuzz run jurisdiction_multicode_add_remove_sequences -- -runs=1000
 cargo +nightly fuzz run circuit_breaker_guardian_sequences -- -runs=1000
+cargo +nightly fuzz run policy_engine_named_policy_sequences -- -runs=1000
 ```
 
 Run until stopped (no `-runs` limit) or add `-max_total_time=300` for a
@@ -55,6 +57,13 @@ each chunk is one contract operation. Chunks beyond the per-target op cap
 - `circuit_breaker_guardian_sequences`: 3 bytes per op. `b0 % 4` = add /
   remove / freeze / unfreeze, `b1 % 5` = guardian index, `b2 % 3` = caller
   index (admin or one of the guardian slots).
+- `policy_engine_named_policy_sequences`: 3 bytes per op. `b0 % 5` =
+  create policy / remove policy / add check / remove check / evaluate,
+  `b1 % 4` = policy name index, `b2` = argument (combine op parity for
+  create, check index for remove check). A per-policy check-count model is
+  compared against `get_policy` after every op, and every error must be the
+  documented one (`PolicyAlreadyExists`, `PolicyNotFound`,
+  `MaxDepthExceeded`, `IndexOutOfBounds`).
 
 ### Extending a target
 
