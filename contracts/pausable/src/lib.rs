@@ -109,7 +109,9 @@
 //! A [`PauserChanged`] event is emitted whenever the pauser is set or cleared.
 #![no_std]
 
-use soroban_sdk::{contractmeta, contracttype, Env, String};
+#[cfg(target_family = "wasm")]
+use soroban_sdk::contractmeta;
+use soroban_sdk::{contracttype, symbol_short, Address, Env, String, Symbol};
 
 // Embed crate version and repository URL into the WASM custom section so
 // deployed artifacts can be traced back to a release. `contractmeta!` expands
@@ -120,6 +122,19 @@ use soroban_sdk::{contractmeta, contracttype, Env, String};
 contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
 #[cfg(target_family = "wasm")]
 contractmeta!(key = "source", val = env!("CARGO_PKG_REPOSITORY"));
+
+/// Event topic emitted by [`set_pauser`] and [`clear_pauser`].
+pub const PAUSER_CHANGED: Symbol = symbol_short!("pauser");
+
+/// Event payload emitted by [`set_pauser`] and [`clear_pauser`].
+///
+/// `pauser` is `Some(address)` when the role is assigned and `None` when it is
+/// cleared.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauserChanged {
+    pub pauser: Option<Address>,
+}
 
 #[contracttype]
 #[derive(Clone)]
@@ -165,7 +180,7 @@ fn active_scopes(env: &Env) -> soroban_sdk::Vec<PauseScope> {
 /// Pause a single feature while other features remain operational.
 pub fn pause_scope(env: &Env, scope: PauseScope) {
     let mut scopes = active_scopes(env);
-    if !scopes.contains(scope.clone()) {
+    if !scopes.contains(scope) {
         scopes.push_back(scope);
         env.storage().instance().set(&DataKey::PausedScopes, &scopes);
     }

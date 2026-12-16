@@ -35,6 +35,9 @@ Source: `contracts/allowlist-token/src/lib.rs`
 | 13 | `BatchTooLarge` |  |
 | 14 | `AddressFrozen` | `transfer` involves an address that is currently frozen. |
 | 15 | `ClawbackRequiresFreeze` | `clawback` was called against an address that is not frozen while `clawback_requires_freeze` is enabled. |
+| 16 | `MaxBalanceExceeded` | A transfer would leave the recipient above the global or per-address maximum balance. |
+| 17 | `MaxHoldersReached` | A transfer would add a new holder beyond the configured `MaxHolders`. |
+| 18 | `UpgradeDelayTooShort` | `propose_upgrade` was called with a delay below [`MIN_UPGRADE_DELAY_LEDGERS`]. |
 
 ### audit-log
 
@@ -48,6 +51,7 @@ Source: `contracts/audit-log/src/lib.rs`
 | 4 | `PageTooLarge` | `limit` passed to `list_entries` exceeds [`MAX_PAGE_SIZE`]. |
 | 5 | `ContractPaused` | `record` was called while the contract is paused. |
 | 6 | `DetailTooLong` | `detail` string passed to `record` exceeds [`MAX_DETAIL_LEN`] bytes. |
+| 7 | `NotWriter` | The caller is not an authorized writer in the allowlist. |
 
 ### circuit-breaker
 
@@ -60,6 +64,7 @@ Source: `contracts/circuit-breaker/src/lib.rs`
 | 3 | `NotAuthorized` |  |
 | 4 | `NoPendingAdmin` |  |
 | 5 | `PendingAdminMismatch` |  |
+| 6 | `TooManyGuardians` |  |
 
 ### compliance-aggregator
 
@@ -74,6 +79,7 @@ Source: `contracts/compliance-aggregator/src/lib.rs`
 | 5 | `EmptyAddressList` |  |
 | 6 | `BatchTooLarge` |  |
 | 7 | `ContractPaused` |  |
+| 8 | `IncompatibleInterfaceVersion` | A registered primitive reports an `interface_version()` that does not match [`COMPLIANCE_CHECK_INTERFACE_VERSION`]. The call is refused rather than risking a silent misdecode of the primitive's result. |
 
 ### denylist-gate
 
@@ -96,6 +102,10 @@ Source: `contracts/denylist-gate/src/lib.rs`
 | 13 | `NoPendingAdmin` |  |
 | 14 | `PendingAdminMismatch` |  |
 | 15 | `UpgradeDelayTooShort` |  |
+| 16 | `InvalidExpiry` |  |
+| 17 | `SenderDenied` | `check_pair`: the sender (`from`) is denylisted. |
+| 18 | `ReceiverDenied` | `check_pair`: the receiver (`to`) is denylisted. |
+| 19 | `SignerApprovalRequired` | The caller is not a current signer, or multisig mode is required for this operation but has not been enabled. |
 
 ### jurisdiction-flag
 
@@ -113,6 +123,10 @@ Source: `contracts/jurisdiction-flag/src/lib.rs`
 | 8 | `NoPendingIssuer` | `accept_issuer` was called when no transfer is in progress. |
 | 9 | `PendingIssuerMismatch` | The address calling `accept_issuer` does not match the pending issuer stored by `propose_issuer`. |
 | 10 | `TooManyCodes` | `add_jurisdiction` was called when the address already has [`MAX_CODES_PER_ADDRESS`] codes attached. |
+| 11 | `JurisdictionCooldownActive` | A jurisdiction change was attempted for an address before its configured cooldown elapsed (#777). |
+| 12 | `InvalidGroup` | `set_group` was given an empty or malformed group name, or no codes. |
+| 13 | `UpgradeDelayTooShort` | Upgrade delay is shorter than [`MIN_UPGRADE_DELAY_LEDGERS`]. |
+| 14 | `UpgradeNotReady` | No upgrade is pending, or its timelock has not elapsed. |
 
 ### multisig-admin
 
@@ -133,6 +147,10 @@ Source: `contracts/multisig-admin/src/lib.rs`
 | 11 | `DuplicateSigner` | A duplicate signer address was found in the `signers` list passed to `initialize`. Duplicates are rejected because `__check_auth` counts distinct signer addresses, so a duplicated entry can make the threshold impossible to reach. |
 | 12 | `NotASigner` | The caller is not in the current signer set. |
 | 13 | `AlreadyApproved` | The signer has already approved this proposal. |
+| 14 | `NotApproved` | The signer has not approved this proposal. |
+| 15 | `TimelockNotMet` | Execution timelock delay has not yet passed. |
+| 16 | `InvalidWeight` | Signer weight is invalid (must be >= 1). |
+| 17 | `WeightsMismatch` | Number of signers does not match number of weights. |
 
 ### policy-engine
 
@@ -149,6 +167,10 @@ Source: `contracts/policy-engine/src/lib.rs`
 | 7 | `ContractPaused` | Returned by state-changing entry points while the contract is paused. |
 | 8 | `CheckIndexOutOfRange` | Returned by `get_check` when the requested index is out of range. |
 | 9 | `UpgradeNotReady` | Returned by `commit_upgrade` when no upgrade is pending or its delay has not elapsed. |
+| 10 | `IncompatibleCheckInterface` | Returned when a configured check contract reports an `interface_version()` that does not match [`CHECK_INTERFACE_VERSION`]. |
+| 11 | `PolicyAlreadyExists` | Returned by `create_policy` when the name is already in use. |
+| 12 | `PolicyNotFound` | Returned when no policy with the requested name exists. |
+| 13 | `MaxChecksTooHigh` | Returned by `set_max_checks` for values above [`MAX_CHECKS_HARD_LIMIT`]. |
 
 ## Examples
 
@@ -277,4 +299,18 @@ Source: `examples/rwa-token-aggregator/src/lib.rs`
 | 6 | `DeniedByGate` |  |
 | 7 | `JurisdictionNotPermitted` |  |
 | 8 | `ComplianceUnavailable` | The aggregator call itself failed (misconfiguration or a downstream trap). Treated as a denial: the token fails closed. |
+| 9 | `NotAllowlisted` |  |
+
+### tokenized-fund
+
+Source: `examples/tokenized-fund/src/lib.rs`
+
+| Code | Error | Description |
+|------|-------|-------------|
+| 1 | `NotInitialized` |  |
+| 2 | `AlreadyInitialized` |  |
+| 3 | `InsufficientBalance` |  |
+| 4 | `CircuitBreakerFrozen` |  |
+| 5 | `NotAllowlisted` |  |
+| 6 | `JurisdictionNotPermitted` |  |
 

@@ -2,9 +2,9 @@ use super::*;
 use audit_log::{AuditLog, AuditLogClient};
 use denylist_gate::{DenylistGate, DenylistGateClient};
 use jurisdiction_flag::{JurisdictionFlag, JurisdictionFlagClient};
-use policy_engine::{CheckKind, CombineOp, PolicyEngine, PolicyEngineClient};
+use policy_engine::{CheckKind, CombineOp, DenylistCheck, JurisdictionCheck, PolicyEngine, PolicyEngineClient};
 use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{symbol_short, vec, Env, String};
+use soroban_sdk::{vec, Env, String};
 
 fn setup(
     env: &Env,
@@ -31,18 +31,18 @@ fn setup(
     let policy_admin = Address::generate(env);
     let policy_id = env.register(PolicyEngine, ());
     let policy_client = PolicyEngineClient::new(env, &policy_id);
-    policy_client.initialize(&policy_admin, &CombineOp::All);
+    policy_client.initialize(&policy_admin, &CombineOp::All, &None);
 
     // Add checks to policy-engine
-    let denylist_check = CheckKind::Denylist {
+    let denylist_check = CheckKind::Denylist(DenylistCheck {
         contract: gate_id.clone(),
-    };
+    });
     policy_client.add_check(&policy_admin, &denylist_check);
 
-    let jurisdiction_check = CheckKind::Jurisdiction {
+    let jurisdiction_check = CheckKind::Jurisdiction(JurisdictionCheck {
         contract: flag_id.clone(),
         allowed_codes: vec![env, String::from_str(env, "US"), String::from_str(env, "CA")],
-    };
+    });
     policy_client.add_check(&policy_admin, &jurisdiction_check);
 
     // Deploy audit-log
@@ -54,6 +54,7 @@ fn setup(
     let demo_id = env.register(PolicyEngineAuditDemo, ());
     let demo_client = PolicyEngineAuditDemoClient::new(env, &demo_id);
     demo_client.initialize(&policy_id, &log_id);
+    AuditLogClient::new(env, &log_id).add_writer(&log_admin, &demo_id);
 
     (gate_id, gate_admin, flag_id, flag_issuer, demo_client)
 }
@@ -87,7 +88,7 @@ fn test_passing_evaluation_is_logged() {
 
     let entry = log_client.get_entry(&0).unwrap();
     assert_eq!(entry.source, demo_client.address);
-    assert_eq!(entry.kind, symbol_short!("policy_pass"));
+    assert_eq!(entry.kind, Symbol::new(&env, "policy_pass"));
     assert_eq!(entry.subject, alice);
 }
 
@@ -123,7 +124,7 @@ fn test_failing_evaluation_is_logged() {
 
     let entry = log_client.get_entry(&0).unwrap();
     assert_eq!(entry.source, demo_client.address);
-    assert_eq!(entry.kind, symbol_short!("policy_fail"));
+    assert_eq!(entry.kind, Symbol::new(&env, "policy_fail"));
     assert_eq!(entry.subject, alice);
 }
 
@@ -162,14 +163,14 @@ fn test_multiple_evaluations_create_sequential_log_entries() {
     assert_eq!(log_client.entry_count(), 3);
 
     let entry0 = log_client.get_entry(&0).unwrap();
-    assert_eq!(entry0.kind, symbol_short!("policy_pass"));
+    assert_eq!(entry0.kind, Symbol::new(&env, "policy_pass"));
     assert_eq!(entry0.subject, alice);
 
     let entry1 = log_client.get_entry(&1).unwrap();
-    assert_eq!(entry1.kind, symbol_short!("policy_pass"));
+    assert_eq!(entry1.kind, Symbol::new(&env, "policy_pass"));
     assert_eq!(entry1.subject, bob);
 
     let entry2 = log_client.get_entry(&2).unwrap();
-    assert_eq!(entry2.kind, symbol_short!("policy_fail"));
+    assert_eq!(entry2.kind, Symbol::new(&env, "policy_fail"));
     assert_eq!(entry2.subject, charlie);
 }

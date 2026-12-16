@@ -17,6 +17,8 @@ soroban-sdk = { workspace = true }
 compliance-pausable = { workspace = true }
 
 [dev-dependencies]
+circuit-breaker = { path = "../circuit-breaker", features = ["testutils"] }
+compliance-test-trace = { path = "../../crates/test-trace" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 denylist-gate = { path = "../denylist-gate", features = ["testutils"] }
 denylist-gate-consumer = { path = "../../examples/denylist-gate-consumer", features = ["testutils"] }

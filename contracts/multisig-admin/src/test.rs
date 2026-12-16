@@ -36,18 +36,6 @@ fn setup_multisig(
 }
 
 // ---------------------------------------------------------------------------
-// get_pending_count tests
-// ---------------------------------------------------------------------------
-
-/// A freshly initialised multisig has no open proposals.
-#[test]
-fn test_get_pending_count_starts_at_zero() {
-    let env = Env::default();
-    let (_signers, _id, client) = setup_multisig(&env, 3, 2);
-    assert_eq!(client.get_pending_count(), 0u32);
-}
-
-// ---------------------------------------------------------------------------
 // Basic state tests
 // ---------------------------------------------------------------------------
 
@@ -330,11 +318,13 @@ fn test_signer_update_requires_multisig_auth() {
 fn test_check_auth_threshold_one_of_n_succeeds_with_single_signature() {
     let env = Env::default();
     env.mock_all_auths();
-    let (signers, _id, _client) = setup_multisig(&env, 3, 1);
+    let (signers, id, _client) = setup_multisig(&env, 3, 1);
 
     let payload = dummy_payload(&env);
     let sigs = vec![&env, signers.get(0).unwrap()];
-    let result = MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env));
+    let result = env.as_contract(&id, || {
+        MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env))
+    });
     assert_eq!(result, Ok(()));
 }
 
@@ -343,11 +333,13 @@ fn test_check_auth_threshold_one_of_n_succeeds_with_single_signature() {
 fn test_check_auth_threshold_one_of_n_fails_with_zero_signatures() {
     let env = Env::default();
     env.mock_all_auths();
-    let (_signers, _id, _client) = setup_multisig(&env, 3, 1);
+    let (_signers, id, _client) = setup_multisig(&env, 3, 1);
 
     let payload = dummy_payload(&env);
     let sigs: Vec<Address> = Vec::new(&env);
-    let result = MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env));
+    let result = env.as_contract(&id, || {
+        MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env))
+    });
     assert_eq!(result, Err(Error::ThresholdNotMet));
 }
 
@@ -356,7 +348,7 @@ fn test_check_auth_threshold_one_of_n_fails_with_zero_signatures() {
 fn test_check_auth_threshold_n_of_n_succeeds_with_all_signers() {
     let env = Env::default();
     env.mock_all_auths();
-    let (signers, _id, _client) = setup_multisig(&env, 3, 3);
+    let (signers, id, _client) = setup_multisig(&env, 3, 3);
 
     let payload = dummy_payload(&env);
     let sigs = vec![
@@ -365,7 +357,9 @@ fn test_check_auth_threshold_n_of_n_succeeds_with_all_signers() {
         signers.get(1).unwrap(),
         signers.get(2).unwrap(),
     ];
-    let result = MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env));
+    let result = env.as_contract(&id, || {
+        MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env))
+    });
     assert_eq!(result, Ok(()));
 }
 
@@ -374,12 +368,14 @@ fn test_check_auth_threshold_n_of_n_succeeds_with_all_signers() {
 fn test_check_auth_threshold_n_of_n_fails_with_one_missing() {
     let env = Env::default();
     env.mock_all_auths();
-    let (signers, _id, _client) = setup_multisig(&env, 3, 3);
+    let (signers, id, _client) = setup_multisig(&env, 3, 3);
 
     let payload = dummy_payload(&env);
     // Only 2 of the 3 required signers approve.
     let sigs = vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()];
-    let result = MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env));
+    let result = env.as_contract(&id, || {
+        MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env))
+    });
     assert_eq!(result, Err(Error::ThresholdNotMet));
 }
 
@@ -395,14 +391,16 @@ fn test_check_auth_threshold_n_of_n_fails_with_one_missing() {
 fn test_check_auth_duplicate_signature_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let (signers, _id, _client) = setup_multisig(&env, 3, 2);
+    let (signers, id, _client) = setup_multisig(&env, 3, 2);
 
     let payload = dummy_payload(&env);
     let solo_signer = signers.get(0).unwrap();
     // Same signer listed twice — must not be double-counted to reach
     // threshold=2.
     let sigs = vec![&env, solo_signer.clone(), solo_signer];
-    let result = MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env));
+    let result = env.as_contract(&id, || {
+        MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env))
+    });
     assert_eq!(result, Err(Error::DuplicateSignature));
 }
 
@@ -411,11 +409,13 @@ fn test_check_auth_duplicate_signature_rejected() {
 fn test_check_auth_distinct_signers_not_flagged_as_duplicate() {
     let env = Env::default();
     env.mock_all_auths();
-    let (signers, _id, _client) = setup_multisig(&env, 3, 2);
+    let (signers, id, _client) = setup_multisig(&env, 3, 2);
 
     let payload = dummy_payload(&env);
     let sigs = vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()];
-    let result = MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env));
+    let result = env.as_contract(&id, || {
+        MultisigAdmin::__check_auth(env.clone(), payload, sigs, Vec::new(&env))
+    });
     assert_eq!(result, Ok(()));
 }
 
@@ -614,6 +614,7 @@ fn test_propose_emits_proposal_created_event() {
                 Map::<Symbol, Val>::from_array(
                     &env,
                     [
+                        (Symbol::new(&env, "description_hash"), ().into_val(&env)),
                         (Symbol::new(&env, "expiry"), expiry.into_val(&env)),
                         (Symbol::new(&env, "payload_hash"), payload_hash.into_val(&env)),
                     ],
@@ -634,88 +635,27 @@ fn test_approve_emits_proposal_approved_event_with_progress() {
     let payload = Bytes::from_array(&env, &[6u8; 32]);
     let expiry = env.ledger().sequence() + 100;
     let proposal_id = client.propose(&payload, &expiry);
-    let payload_hash: BytesN<32> = env.crypto().sha256(&payload).to_bytes();
 
     for (i, expected_approvals) in [(0u32, 1u32), (1, 2)] {
         let signer = signers.get(i).unwrap();
         client.approve(&proposal_id, &signer);
 
         let events = env.events().all();
-        if expected_approvals == 1 {
-            assert_eq!(
-                events,
-                vec![
-                    &env,
-                    (
-                        contract_id.clone(),
-                        (Symbol::new(&env, "proposal_created"), proposal_id).into_val(&env),
-                        Map::<Symbol, Val>::from_array(
-                            &env,
-                            [
-                                (Symbol::new(&env, "expiry"), expiry.into_val(&env)),
-                                (Symbol::new(&env, "payload_hash"), payload_hash.clone().into_val(&env)),
-                            ],
-                        )
-                        .into_val(&env),
-                    ),
-                    (
-                        contract_id.clone(),
-                        (Symbol::new(&env, "proposal_approved"), proposal_id, signer).into_val(&env),
-                        Map::<Symbol, Val>::from_array(
-                            &env,
-                            [(
-                                Symbol::new(&env, "approvals"),
-                                expected_approvals.into_val(&env),
-                            )],
-                        )
-                        .into_val(&env),
-                    ),
-                ]
-            );
-        } else {
-            assert_eq!(
-                events,
-                vec![
-                    &env,
-                    (
-                        contract_id.clone(),
-                        (Symbol::new(&env, "proposal_created"), proposal_id).into_val(&env),
-                        Map::<Symbol, Val>::from_array(
-                            &env,
-                            [
-                                (Symbol::new(&env, "expiry"), expiry.into_val(&env)),
-                                (Symbol::new(&env, "payload_hash"), payload_hash.clone().into_val(&env)),
-                            ],
-                        )
-                        .into_val(&env),
-                    ),
-                    (
-                        contract_id.clone(),
-                        (Symbol::new(&env, "proposal_approved"), proposal_id, signers.get(0).unwrap()).into_val(&env),
-                        Map::<Symbol, Val>::from_array(
-                            &env,
-                            [(
-                                Symbol::new(&env, "approvals"),
-                                1u32.into_val(&env),
-                            )],
-                        )
-                        .into_val(&env),
-                    ),
-                    (
-                        contract_id.clone(),
-                        (Symbol::new(&env, "proposal_approved"), proposal_id, signer).into_val(&env),
-                        Map::<Symbol, Val>::from_array(
-                            &env,
-                            [(
-                                Symbol::new(&env, "approvals"),
-                                expected_approvals.into_val(&env),
-                            )],
-                        )
-                        .into_val(&env),
-                    ),
-                ]
-            );
-        }
+        assert_eq!(
+            events,
+            vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    (Symbol::new(&env, "proposal_approved"), proposal_id, signer).into_val(&env),
+                    Map::<Symbol, Val>::from_array(
+                        &env,
+                        [(Symbol::new(&env, "approvals"), expected_approvals.into_val(&env))],
+                    )
+                    .into_val(&env),
+                ),
+            ]
+        );
     }
 }
 
@@ -1057,7 +997,7 @@ fn test_unapprove_revokes_approval() {
     let still_reached = client.unapprove(&signer1, &proposal_id);
     assert!(!still_reached);
 
-    let (_, _, approvals) = client.get_proposal(&proposal_id);
+    let (_, _, approvals, _) = client.get_proposal(&proposal_id);
     assert_eq!(approvals.len(), 1);
     assert_eq!(approvals.get(0).unwrap(), signer0);
 

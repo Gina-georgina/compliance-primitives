@@ -1,9 +1,9 @@
 use super::*;
 use circuit_breaker::{CircuitBreaker, CircuitBreakerClient as BreakerClient};
 use denylist_gate::{DenylistGate, DenylistGateClient};
-use policy_engine::{CheckKind, CombineOp, PolicyEngine, PolicyEngineClient};
+use policy_engine::{CheckKind, CombineOp, DenylistCheck, PolicyEngine, PolicyEngineClient};
 use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{vec as svec, Env};
+use soroban_sdk::Env;
 
 fn setup(env: &Env) -> (Address, Address, Address, Address, Address, Address) {
     env.mock_all_auths();
@@ -22,14 +22,14 @@ fn setup(env: &Env) -> (Address, Address, Address, Address, Address, Address) {
     let policy_admin = Address::generate(env);
     let policy_id = env.register(PolicyEngine, ());
     let policy_client = PolicyEngineClient::new(env, &policy_id);
-    policy_client.initialize(&policy_admin, &CombineOp::All);
+    policy_client.initialize(&policy_admin, &CombineOp::All, &None);
     
     // Add denylist check to policy
     policy_client.add_check(
         &policy_admin,
-        &CheckKind::Denylist {
+        &CheckKind::Denylist(DenylistCheck {
             contract: gate_id.clone(),
-        },
+        }),
     );
 
     (
@@ -51,7 +51,7 @@ fn test_transfer_passes_when_breaker_unfrozen_and_policy_passes() {
     let alice = Address::generate(&env);
     let bob = Address::generate(&env);
 
-    let result = GatedTransferContract::check_transfer(&env, &breaker_id, &policy_id, &alice, &bob);
+    let result = GatedTransferContract::check_transfer(env.clone(), breaker_id.clone(), policy_id.clone(), alice.clone(), bob.clone());
     assert_eq!(result, Ok(true));
 }
 
@@ -67,7 +67,7 @@ fn test_transfer_fails_when_breaker_frozen() {
     // Freeze the breaker
     BreakerClient::new(&env, &breaker_id).freeze(&breaker_admin, &None);
 
-    let result = GatedTransferContract::check_transfer(&env, &breaker_id, &policy_id, &alice, &bob);
+    let result = GatedTransferContract::check_transfer(env.clone(), breaker_id.clone(), policy_id.clone(), alice.clone(), bob.clone());
     assert_eq!(result, Err(Error::CircuitBreakerFrozen));
 }
 
@@ -82,12 +82,12 @@ fn test_transfer_recovers_after_unfreeze() {
 
     // Freeze the breaker
     BreakerClient::new(&env, &breaker_id).freeze(&breaker_admin, &None);
-    let result = GatedTransferContract::check_transfer(&env, &breaker_id, &policy_id, &alice, &bob);
+    let result = GatedTransferContract::check_transfer(env.clone(), breaker_id.clone(), policy_id.clone(), alice.clone(), bob.clone());
     assert_eq!(result, Err(Error::CircuitBreakerFrozen));
 
     // Unfreeze the breaker
     BreakerClient::new(&env, &breaker_id).unfreeze(&breaker_admin);
-    let result = GatedTransferContract::check_transfer(&env, &breaker_id, &policy_id, &alice, &bob);
+    let result = GatedTransferContract::check_transfer(env.clone(), breaker_id.clone(), policy_id.clone(), alice.clone(), bob.clone());
     assert_eq!(result, Ok(true));
 }
 
@@ -103,7 +103,7 @@ fn test_policy_violation_when_address_denied() {
     // Add bob to denylist
     DenylistGateClient::new(&env, &gate_id).add_to_denylist(&gate_admin, &bob);
 
-    let result = GatedTransferContract::check_transfer(&env, &breaker_id, &policy_id, &alice, &bob);
+    let result = GatedTransferContract::check_transfer(env.clone(), breaker_id.clone(), policy_id.clone(), alice.clone(), bob.clone());
     assert_eq!(result, Err(Error::PolicyViolation));
 }
 
@@ -123,6 +123,6 @@ fn test_breaker_takes_precedence_over_policy() {
     BreakerClient::new(&env, &breaker_id).freeze(&breaker_admin, &None);
 
     // Should get CircuitBreakerFrozen error, not PolicyViolation
-    let result = GatedTransferContract::check_transfer(&env, &breaker_id, &policy_id, &alice, &bob);
+    let result = GatedTransferContract::check_transfer(env.clone(), breaker_id.clone(), policy_id.clone(), alice.clone(), bob.clone());
     assert_eq!(result, Err(Error::CircuitBreakerFrozen));
 }

@@ -75,6 +75,10 @@
 //!   3-of-3 set can lower to 2-of-3 and then remove a lost key.
 #![no_std]
 
+#[cfg(test)]
+#[macro_use]
+extern crate std;
+
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contractmeta,
     contracttype, Address, BytesN, Env, String, Symbol, Vec,
@@ -176,7 +180,7 @@ pub const INTERFACE_VERSION: u32 = 2;
 /// transact.
 pub const REASON_ALLOWED: u32 = 0;
 /// Reason code returned when the address is on the denylist.
-pub const REASON_DENYLISTED: u32 = 1;
+pub const REASON_DENYLISTED: u32 = 2;
 
 /// Result of the shared `ComplianceCheck` interface.
 ///
@@ -184,7 +188,7 @@ pub const REASON_DENYLISTED: u32 = 1;
 /// [`REASON_ALLOWED`] (0) always accompanies `allowed == true`. Non-zero codes
 /// accompany `allowed == false` and identify the reason:
 ///
-/// - [`REASON_DENYLISTED`] (1): the address is on the denylist.
+/// - [`REASON_DENYLISTED`] (2): the address is on the denylist.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckResult {
@@ -757,9 +761,11 @@ impl DenylistGate {
     /// write path (and `check`) calls `extend_instance_ttl` explicitly.
     pub fn add_to_denylist(env: Env, caller: Address, address: Address) -> Result<(), Error> {
         Self::reject_if_paused(&env)?;
-        if let Some(signer_set) = Self::require_denylist_authority(&env, &caller)? {
+        if env.storage().instance().has(&DataKey::SignerSet) {
+            let signer_set = Self::require_signer(&env, &caller)?;
             return Self::approve(&env, caller, SignerAction::DenyAdd(address), signer_set);
         }
+        // `deny` authorizes `caller`. Authorizing twice in one frame traps.
         Self::deny(&env, &caller, &address, None, None)
     }
 
@@ -905,7 +911,7 @@ impl DenylistGate {
 
         for address in addresses.iter() {
             Self::remove_entry(&env, &address);
-            DenyRemove { address, by: admin.clone() }.publish(&env);
+            DenyRemove { address, by: caller.clone() }.publish(&env);
         }
         Ok(())
     }
@@ -984,15 +990,10 @@ impl DenylistGate {
         if !Self::check(env.clone(), from) {
             return Err(Error::SenderDenied);
         }
-        if !env
-            .storage()
-            .persistent()
-            .get(&DataKey::Denied(to))
-            .unwrap_or(false)
-        {
-            return Ok(());
+        if !Self::check(env, to) {
+            return Err(Error::ReceiverDenied);
         }
-        Err(Error::ReceiverDenied)
+        Ok(())
     }
 
     /// Unified compliance check — returns a [`CheckResult`] describing whether

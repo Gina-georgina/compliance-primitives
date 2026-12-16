@@ -127,9 +127,9 @@ impl ExampleToken {
         if from_balance < amount {
             return Err(Error::InsufficientBalance);
         }
-        let to_balance = Self::balance(env.clone(), to.clone());
-
         env.storage().persistent().set(&DataKey::Balance(from.clone()), &(from_balance - amount));
+        // Read after the debit so a self-transfer leaves the balance unchanged.
+        let to_balance = Self::balance(env.clone(), to.clone());
         env.storage().persistent().set(&DataKey::Balance(to.clone()), &(to_balance + amount));
         Ok(())
     }

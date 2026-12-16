@@ -52,7 +52,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address, Symbol,
     Env, String, Vec,
 };
 
@@ -205,7 +205,7 @@ impl RwaAggregatorToken {
                 // Surface the aggregator's reason code so operators can tell
                 // *why* the gate denied, not just which gate it was.
                 env.events().publish(
-                    (symbol_short!("compliance"), symbol_short!("denied")),
+                    (Symbol::new(env, "compliance"), symbol_short!("denied")),
                     (party.clone(), result.check, result.code),
                 );
                 return Err(match result.check {

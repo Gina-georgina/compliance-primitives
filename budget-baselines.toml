@@ -1,18 +1,18 @@
 [allowlist-token.transfer]
-cpu = 1
-memory = 1
+cpu = 357263
+memory = 129112
 
 [allowlist-token.add_to_allowlist]
-cpu = 1
-memory = 1
+cpu = 166088
+memory = 59703
 
 [allowlist-token.add_to_allowlist_delegated]
-cpu = 1
-memory = 1
+cpu = 650784
+memory = 72784
 
 [denylist-gate.check]
-cpu = 1
-memory = 1
+cpu = 59510
+memory = 27278
 
 [denylist-gate.add_to_denylist_without_audit_log]
 cpu = 1
@@ -23,8 +23,8 @@ cpu = 1
 memory = 1
 
 [jurisdiction-flag.is_permitted_jurisdiction]
-cpu = 1
-memory = 1
+cpu = 97748
+memory = 37138
 
 [policy-engine.evaluate]
 cpu = 1
@@ -66,13 +66,13 @@ memory = 40000
 # (`test_budget_regression_audit_log_record`). CI fails if either value
 # regresses by more than 10%.
 [audit-log.record]
-cpu = 1
-memory = 1
+cpu = 414336
+memory = 143012
 
 # circuit-breaker's hottest entrypoint: `is_frozen`, read on every check by
 # consumers such as `compliance-aggregator`. Measured by
 # `test_budget_regression_is_frozen`. CI fails if either value regresses by
 # more than 10%.
 [circuit-breaker.is_frozen]
-cpu = 1
-memory = 1
+cpu = 34785
+memory = 12808

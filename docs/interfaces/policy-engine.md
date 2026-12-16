@@ -21,6 +21,9 @@ A configurable policy composition contract that evaluates denylist and jurisdict
 | `get_policy(name)` | Read a named policy, including its `policy_version` and `max_checks`. |
 | `get_checks(name)` | Read the configured checks for a named policy. |
 | `get_op(name)` | Read whether the named policy's checks are combined with all/any semantics. |
+| `list_policies(start, limit)` | Return policy ids in key order, at most 20 per page. Ids outside the range give an empty page. |
+| `pause(admin)` | Reject `add_check`, `remove_check`, and `clear_checks` until `unpause`. Admin-only. Emits `Paused`. |
+| `unpause(admin)` | Lift the pause. Admin-only. Emits `Unpaused`. |
 | `is_paused()` | Read whether the policy engine is currently paused. |
 
 ## Multiple named policies

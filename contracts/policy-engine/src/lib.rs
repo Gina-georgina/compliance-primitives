@@ -96,7 +96,7 @@
 
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contractmeta,
-    contracttype, Address, BytesN, Env, String, Symbol, Vec,
+    contracttype, Address, BytesN, Env, Map, String, Symbol, Vec,
 };
 
 // ---------------------------------------------------------------------------
@@ -117,13 +117,13 @@ contractmeta!(key = "source", val = "https://github.com/example/stellar-complian
 /// it calls. Bump this (and the shared trait's version) whenever the check
 /// interface changes shape; `evaluate` refuses to call a check whose
 /// `interface_version()` does not match.
-pub const CHECK_INTERFACE_VERSION: u32 = 1;
+pub const CHECK_INTERFACE_VERSION: u32 = 2;
 
-/// Result returned by a versioned compliance check.
+/// Outcome of a single check, as used inside the engine.
 ///
 /// `allowed` is the pass/fail decision; `code` is a machine-readable reason
-/// code (e.g. `"OK"`, `"DENYLISTED"`, `"BAD_JURISDICTION"`) so aggregators
-/// and wallets can surface *why* a policy denied instead of an opaque bool.
+/// code (e.g. `"OK"`, `"DENYLISTED"`, `"BAD_JURISDICTION"`) so callers can see
+/// *why* a policy denied instead of an opaque bool.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckResult {
@@ -136,18 +136,16 @@ pub struct CheckResult {
 /// `check()` on a deployed denylist-gate instance. We do not take a direct
 /// crate dependency on `denylist-gate` to avoid colliding wasm exports.
 ///
-/// ## Migration note
+/// ## Versioning
 ///
-/// The trait is versioned: every implementer must expose
-/// `interface_version()` returning [`CHECK_INTERFACE_VERSION`], and `check`
-/// now returns a [`CheckResult`] carrying a reason code. `evaluate` verifies
-/// the version before calling `check`; implementers that predate the
-/// versioned interface will fail the compatibility check rather than being
-/// called with an incompatible signature.
+/// The denylist, jurisdiction and allowlist contracts expose
+/// `interface_version()`. The engine verifies it against
+/// [`CHECK_INTERFACE_VERSION`] before calling them. Their check functions
+/// return a bare `bool`; the engine attaches the reason code itself.
 #[contractclient(name = "DenylistCheckClient")]
 pub trait DenylistCheckInterface {
     fn interface_version(env: Env) -> u32;
-    fn check(env: Env, address: Address) -> CheckResult;
+    fn check(env: Env, address: Address) -> bool;
 }
 
 /// Describes the `jurisdiction-flag` contract interface used for
@@ -160,14 +158,13 @@ pub trait JurisdictionCheckInterface {
         env: Env,
         address: Address,
         allowed_codes: Vec<String>,
-    ) -> CheckResult;
+    ) -> bool;
 }
 
 /// Describes the `circuit-breaker` contract interface used for cross-contract
 /// calls. Same reason as above for avoiding a direct crate dep.
 #[contractclient(name = "CircuitBreakerClient")]
 pub trait CircuitBreakerInterface {
-    fn interface_version(env: Env) -> u32;
     fn is_frozen(env: Env) -> bool;
 }
 
@@ -176,18 +173,7 @@ pub trait CircuitBreakerInterface {
 #[contractclient(name = "AllowlistCheckClient")]
 pub trait AllowlistCheckInterface {
     fn interface_version(env: Env) -> u32;
-    fn is_allowed(env: Env, address: Address) -> CheckResult;
-}
-
-/// Amount-aware compliance check interface.
-///
-/// Checks that need the transfer amount (e.g. travel-rule thresholds) can be
-/// plugged in by implementing `check_with_amount(address, amount)`. The
-/// engine calls this method from `evaluate_with_amount`; when no amount is
-/// supplied the engine falls back to the address-only `check` method.
-#[contractclient(name = "AmountAwareCheckClient")]
-pub trait AmountAwareCheckInterface {
-    fn check_with_amount(env: Env, address: Address, amount: i128) -> bool;
+    fn is_allowed(env: Env, address: Address) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +475,36 @@ pub struct UpgradePerformed {
     pub admin: Address,
 }
 
+/// Emitted when the contract is paused via `pause`.
+#[contractevent]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Emitted when the contract is resumed via `unpause`.
+#[contractevent]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Emitted when a named policy is created via `create_policy`.
+#[contractevent]
+pub struct PolicyCreated {
+    #[topic]
+    pub policy_id: Symbol,
+    pub admin: Address,
+}
+
+/// Emitted when a named policy is removed via `remove_policy`.
+#[contractevent]
+pub struct PolicyRemoved {
+    #[topic]
+    pub policy_id: Symbol,
+    pub admin: Address,
+}
+
 /// Carries information about a failed check. Serializable on-chain, so it can
 /// be embedded in contract events or returned from view calls.
 ///
@@ -636,9 +652,9 @@ impl PolicyEngine {
         }
         let empty: Vec<CheckKind> = Vec::new(&env);
         policies.set(
-            name,
+            name.clone(),
             Policy {
-                admin,
+                admin: admin.clone(),
                 op,
                 checks: empty,
                 max_checks: MAX_CHECKS,
@@ -647,6 +663,7 @@ impl PolicyEngine {
         );
         env.storage().instance().set(&DataKey::Policies, &policies);
         Self::extend_instance_ttl(&env);
+        PolicyCreated { policy_id: name, admin }.publish(&env);
         Ok(())
     }
 
@@ -693,9 +710,10 @@ impl PolicyEngine {
         if !policies.contains_key(name.clone()) {
             return Err(Error::PolicyNotFound);
         }
-        policies.remove(name);
+        policies.remove(name.clone());
         env.storage().instance().set(&DataKey::Policies, &policies);
         Self::extend_instance_ttl(&env);
+        PolicyRemoved { policy_id: name, admin }.publish(&env);
         Ok(())
     }
 
@@ -723,6 +741,32 @@ impl PolicyEngine {
         policies.set(name, policy);
         env.storage().instance().set(&DataKey::Policies, &policies);
         Self::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Pause the contract. Admin-only. While paused, the guarded check
+    /// mutations return `Error::ContractPaused`; evaluation keeps working.
+    /// Pausing an already paused contract is a no-op.
+    pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        if compliance_pausable::is_paused(&env) {
+            return Ok(());
+        }
+        compliance_pausable::pause(&env);
+        Self::extend_instance_ttl(&env);
+        Paused { admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Resume the contract. Admin-only. A no-op when not paused.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        if !compliance_pausable::is_paused(&env) {
+            return Ok(());
+        }
+        compliance_pausable::unpause(&env);
+        Self::extend_instance_ttl(&env);
+        Unpaused { admin }.publish(&env);
         Ok(())
     }
 
@@ -960,17 +1004,22 @@ impl PolicyEngine {
     /// }
     /// ```
     pub fn evaluate(env: Env, from: Address, to: Address) -> Result<bool, Error> {
-        let checks: Vec<CheckKind> = env
-            .storage()
-            .instance()
-            .get(&DataKey::Checks)
-            .ok_or(Error::NotInitialized)?;
-        let op: CombineOp = env
-            .storage()
-            .instance()
-            .get(&DataKey::CombineOp)
-            .ok_or(Error::NotInitialized)?;
-        let (passed, _, _) = Self::evaluate_inner(&env, &checks, &op, &from, &to)?;
+        let name = Self::default_policy_name(&env)?;
+        let policy = Self::load_policy(&env, &name)?;
+        let (passed, _, _) = Self::evaluate_inner(&env, &policy, &from, &to)?;
+        Ok(passed)
+    }
+
+    /// Like `evaluate`, but for the named policy `name`. Returns
+    /// `Err(Error::PolicyNotFound)` if no such policy exists.
+    pub fn evaluate_policy(
+        env: Env,
+        name: Symbol,
+        from: Address,
+        to: Address,
+    ) -> Result<bool, Error> {
+        let policy = Self::load_policy(&env, &name)?;
+        let (passed, _, _) = Self::evaluate_inner(&env, &policy, &from, &to)?;
         Ok(passed)
     }
 
@@ -983,7 +1032,7 @@ impl PolicyEngine {
         let mut results = Vec::new(&env);
         for pair in pairs.iter() {
             let (passed, _, _) =
-                Self::evaluate_inner(&env, &checks, &op, &pair.from, &pair.to)?;
+                Self::evaluate_inner(&env, &policy, &pair.from, &pair.to)?;
             results.push_back(passed);
         }
         Ok(results)
@@ -1014,8 +1063,8 @@ impl PolicyEngine {
     ) -> Result<(bool, Option<CheckFailure>), Error> {
         let name = Self::default_policy_name(&env)?;
         let policy = Self::load_policy(&env, &name)?;
-        let result = Self::evaluate_inner(&env, &name, &policy, &from, &to, None);
-        Ok(result)
+        let (passed, failure, _) = Self::evaluate_inner(&env, &policy, &from, &to)?;
+        Ok((passed, failure))
     }
 
     /// Evaluate the named policy `name` for `(from, to)`.
@@ -1056,18 +1105,49 @@ impl PolicyEngine {
     /// Each check still makes its usual cross-contract call to the contract it
     /// targets. The read-only guarantee covers this contract only.
     pub fn evaluate_dry_run(env: Env, from: Address, to: Address) -> Result<DryRunResult, Error> {
-        let checks: Vec<CheckKind> = env
+        let name = Self::default_policy_name(&env)?;
+        let policy = Self::load_policy(&env, &name)?;
+        let checks = policy.checks;
+        let circuit_breaker_frozen = match env
             .storage()
             .instance()
-            .get(&DataKey::Checks)
-            .ok_or(Error::NotInitialized)?;
-        let op: CombineOp = env
-            .storage()
-            .instance()
-            .get(&DataKey::CombineOp)
-            .ok_or(Error::NotInitialized)?;
-        let result = Self::evaluate_inner(&env, &checks, &op, &from, &to)?;
-        Ok((result.0, result.1))
+            .get::<DataKey, Address>(&DataKey::CircuitBreaker)
+        {
+            Some(addr) => CircuitBreakerClient::new(&env, &addr).is_frozen(),
+            None => false,
+        };
+
+        let mut outcomes = Vec::new(&env);
+        let mut all_pass = true;
+        let mut any_pass = false;
+        for i in 0..checks.len() {
+            let check = checks.get(i).unwrap();
+            Self::verify_check_interface(&env, &check)?;
+            let from_passed = Self::run_check(&env, &check, &from).allowed;
+            let to_passed = Self::run_check(&env, &check, &to).allowed;
+            let both = from_passed && to_passed;
+            all_pass &= both;
+            any_pass |= both;
+            outcomes.push_back(CheckOutcome {
+                check_index: i,
+                kind: Self::check_kind_symbol(&env, &check),
+                from_passed,
+                to_passed,
+            });
+        }
+
+        // Same combine rules as `evaluate_inner`: `All` is vacuously true for an
+        // empty policy, `Any` is false.
+        let policy_passed = match policy.op {
+            CombineOp::All => all_pass,
+            CombineOp::Any => any_pass,
+        };
+
+        Ok(DryRunResult {
+            passed: policy_passed && !circuit_breaker_frozen,
+            circuit_breaker_frozen,
+            checks: outcomes,
+        })
     }
 
     /// Core evaluation. Returns `(passed, failure_detail, reason_code)`.
@@ -1076,15 +1156,15 @@ impl PolicyEngine {
     /// `interface_version()` is verified against
     /// [`CHECK_INTERFACE_VERSION`]; a mismatch aborts with
     /// `Err(Error::IncompatibleCheckInterface)` rather than silently calling
-    /// an incompatible implementer. The reason code from the shared
-    /// [`CheckResult`] is propagated into the emitted `PolicyResult` event.
+    /// an incompatible implementer. The failing
+    /// check's [`CheckResult`] is propagated into the emitted `PolicyResult` event.
     fn evaluate_inner(
         env: &Env,
-        name: &Symbol,
         policy: &Policy,
         from: &Address,
         to: &Address,
     ) -> Result<(bool, Option<CheckFailure>, Symbol), Error> {
+        let checks = &policy.checks;
         // Verify every configured check speaks the expected interface
         // version before we call any of them.
         for i in 0..checks.len() {
@@ -1110,7 +1190,6 @@ impl PolicyEngine {
             }
         }
 
-        let checks = &policy.checks;
         let result = match policy.op {
             CombineOp::All => {
                 let mut result = (true, None, Symbol::new(env, "OK"));
@@ -1261,6 +1340,26 @@ impl PolicyEngine {
         })
     }
 
+    /// Returns up to `limit` policy ids, skipping the first `start`.
+    ///
+    /// Ids are in the policy map's key order and include the default policy.
+    /// `limit` is capped at [`MAX_POLICY_PAGE_SIZE`]. A `start` past the end,
+    /// or an uninitialized contract, yields an empty page. Creating or
+    /// removing policies between calls can shift positions.
+    pub fn list_policies(env: Env, start: u32, limit: u32) -> Vec<Symbol> {
+        let mut page = Vec::new(&env);
+        let policies: Option<Map<Symbol, Policy>> =
+            env.storage().instance().get(&DataKey::Policies);
+        if let Some(policies) = policies {
+            let ids = policies.keys();
+            let end = ids.len().min(start.saturating_add(limit.min(MAX_POLICY_PAGE_SIZE)));
+            for i in start..end {
+                page.push_back(ids.get(i).unwrap());
+            }
+        }
+        page
+    }
+
     /// Returns the current version of a named policy.
     pub fn get_policy_version(env: Env, name: Symbol) -> Result<u32, Error> {
         let policy = Self::load_policy(&env, &name)?;
@@ -1285,9 +1384,8 @@ impl PolicyEngine {
             CheckKind::Allowlist(params) => {
                 AllowlistCheckClient::new(env, &params.contract).interface_version()
             }
-            CheckKind::CircuitBreaker(params) => {
-                CircuitBreakerClient::new(env, &params.contract).interface_version()
-            }
+            // `circuit-breaker` does not implement the versioned check trait.
+            CheckKind::CircuitBreaker(_) => return Ok(()),
         };
         if version != CHECK_INTERFACE_VERSION {
             return Err(Error::IncompatibleCheckInterface);
@@ -1296,44 +1394,32 @@ impl PolicyEngine {
     }
 
     fn run_check(env: &Env, check: &CheckKind, address: &Address) -> CheckResult {
-        match check {
-            CheckKind::Denylist(params) => {
-                let client = DenylistCheckClient::new(env, &params.contract);
-                client.check(address)
-            }
+        let (allowed, denied_code) = match check {
+            CheckKind::Denylist(params) => (
+                DenylistCheckClient::new(env, &params.contract).check(address),
+                "DENYLISTED",
+            ),
             CheckKind::Jurisdiction(params) => {
                 let client = JurisdictionCheckClient::new(env, &params.contract);
                 // A callee error (e.g. `EmptyAllowedCodes`) fails the check.
                 match client.try_is_permitted_jurisdiction(address, &params.allowed_codes) {
-                    Ok(Ok(result)) => result,
-                    _ => CheckResult {
-                        allowed: false,
-                        code: Symbol::new(env, "CheckError"),
-                    },
+                    Ok(Ok(allowed)) => (allowed, "BAD_JURISDICTION"),
+                    _ => (false, "CheckError"),
                 }
             }
-            CheckKind::Allowlist(params) => {
-                let client = AllowlistCheckClient::new(env, &params.contract);
-                client.is_allowed(address)
-            }
-            CheckKind::CircuitBreaker(params) => {
-                // The circuit-breaker check is address-independent: it reflects
-                // the global freeze state of the system. The check passes only
-                // when the breaker is NOT frozen.
-                let _ = address; // address not used for this check kind
-                let client = CircuitBreakerClient::new(env, &params.contract);
-                if client.is_frozen() {
-                    CheckResult {
-                        allowed: false,
-                        code: Symbol::new(env, "FROZEN"),
-                    }
-                } else {
-                    CheckResult {
-                        allowed: true,
-                        code: Symbol::new(env, "OK"),
-                    }
-                }
-            }
+            CheckKind::Allowlist(params) => (
+                AllowlistCheckClient::new(env, &params.contract).is_allowed(address),
+                "NOT_ALLOWLISTED",
+            ),
+            // Address-independent: passes only when the breaker is NOT frozen.
+            CheckKind::CircuitBreaker(params) => (
+                !CircuitBreakerClient::new(env, &params.contract).is_frozen(),
+                "FROZEN",
+            ),
+        };
+        CheckResult {
+            allowed,
+            code: Symbol::new(env, if allowed { "OK" } else { denied_code }),
         }
     }
 
@@ -1355,6 +1441,32 @@ impl PolicyEngine {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    }
+
+    fn default_policy_name(env: &Env) -> Result<Symbol, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::DefaultPolicy)
+            .ok_or(Error::NotInitialized)
+    }
+
+    fn load_policy(env: &Env, name: &Symbol) -> Result<Policy, Error> {
+        let policies: Map<Symbol, Policy> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Policies)
+            .ok_or(Error::NotInitialized)?;
+        policies.get(name.clone()).ok_or(Error::PolicyNotFound)
+    }
+
+    /// Requires auth from the policy's own admin or the contract admin.
+    fn require_policy_admin(env: &Env, name: &Symbol, admin: &Address) -> Result<(), Error> {
+        admin.require_auth();
+        let policy = Self::load_policy(env, name)?;
+        if policy.admin == *admin || Self::get_admin(env.clone())? == *admin {
+            return Ok(());
+        }
+        Err(Error::NotAuthorized)
     }
 
     fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {

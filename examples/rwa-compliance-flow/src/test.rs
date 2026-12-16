@@ -325,19 +325,19 @@ fn test_unified_compliance_check_interface() {
     // Test calling through UNIFIED ComplianceCheck interface
     // All three can now be called with the same pattern:
     // contract.is_compliant(address) -> bool
-    assert!(setup.allowlist_token.is_compliant(&alice));
-    assert!(setup.denylist_gate.is_compliant(&alice));
-    assert!(setup.jurisdiction_flag.is_compliant(&alice));
+    assert!(setup.allowlist_token.is_compliant(&alice).allowed);
+    assert!(setup.denylist_gate.is_compliant(&alice).allowed);
+    assert!(setup.jurisdiction_flag.is_compliant(&alice).allowed);
 
     // For bob (not allowlisted, but has jurisdiction):
-    assert!(!setup.allowlist_token.is_compliant(&bob)); // fails allowlist check
-    assert!(setup.denylist_gate.is_compliant(&bob));    // passes denylist check
-    assert!(setup.jurisdiction_flag.is_compliant(&bob)); // passes jurisdiction check
+    assert!(!setup.allowlist_token.is_compliant(&bob).allowed); // fails allowlist check
+    assert!(setup.denylist_gate.is_compliant(&bob).allowed);    // passes denylist check
+    assert!(setup.jurisdiction_flag.is_compliant(&bob).allowed); // passes jurisdiction check
 
     // For charlie (allowlisted, but denied):
-    assert!(setup.allowlist_token.is_compliant(&charlie)); // passes allowlist check
-    assert!(!setup.denylist_gate.is_compliant(&charlie));  // fails denylist check
-    assert!(!setup.jurisdiction_flag.is_compliant(&charlie)); // fails jurisdiction check
+    assert!(setup.allowlist_token.is_compliant(&charlie).allowed); // passes allowlist check
+    assert!(!setup.denylist_gate.is_compliant(&charlie).allowed);  // fails denylist check
+    assert!(!setup.jurisdiction_flag.is_compliant(&charlie).allowed); // fails jurisdiction check
 
     // ✓ Demonstrates that each contract implements the unified interface
     // External contracts can now compose these primitives polymorphically
@@ -371,13 +371,13 @@ fn test_compliance_check_enables_polymorphic_composition() {
     // }
 
     // All three can be used interchangeably with the same check pattern:
-    assert!(setup.allowlist_token.is_compliant(&alice));
-    assert!(setup.denylist_gate.is_compliant(&alice));
-    assert!(setup.jurisdiction_flag.is_compliant(&alice));
+    assert!(setup.allowlist_token.is_compliant(&alice).allowed);
+    assert!(setup.denylist_gate.is_compliant(&alice).allowed);
+    assert!(setup.jurisdiction_flag.is_compliant(&alice).allowed);
 
-    assert!(setup.allowlist_token.is_compliant(&bob));
-    assert!(setup.denylist_gate.is_compliant(&bob));
-    assert!(setup.jurisdiction_flag.is_compliant(&bob));
+    assert!(setup.allowlist_token.is_compliant(&bob).allowed);
+    assert!(setup.denylist_gate.is_compliant(&bob).allowed);
+    assert!(setup.jurisdiction_flag.is_compliant(&bob).allowed);
 
     // ✓ This demonstrates backward compatibility:
     // Specialized functions still work
