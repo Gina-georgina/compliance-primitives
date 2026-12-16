@@ -10,7 +10,7 @@
 //! 1. **Error variant**: Define `ContractPaused = 4` in your contract's `Error` enum.
 //! 2. **Events**: Define local `Paused` and `Unpaused` `#[contractevent]` structs.
 //! 3. **Admin-gated pause methods**: Expose `pause`, `unpause`, and `is_paused` in your `#[contractimpl]` block.
-//! 4. **Guard placement**: Call `compliance_pausable::require_not_paused(&env, Error::ContractPaused)?`
+//! 4. **Guard placement**: Call `compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?`
 //!    at the top of every state-mutating method.
 //! 5. **Read-only exemption**: Do **not** call `require_not_paused` in read-only query methods.
 #![no_std]
@@ -121,10 +121,10 @@ impl PausableConsumerContract {
 
     /// Update the numeric value stored in instance storage. Admin-only.
     ///
-    /// Blocked while paused via [`compliance_pausable::require_not_paused`].
+    /// Blocked while paused via [`compliance_pausable::require_not_paused_or`].
     pub fn set_value(env: Env, admin: Address, new_value: u32) -> Result<(), Error> {
         // Step 4 guard check: must be at the very top before state mutations
-        compliance_pausable::require_not_paused(&env, Error::ContractPaused)?;
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         Self::require_admin(&env, &admin)?;
 
         env.storage().instance().set(&DataKey::StoredValue, &new_value);
@@ -138,10 +138,10 @@ impl PausableConsumerContract {
 
     /// Update arbitrary config text in persistent storage. Admin-only.
     ///
-    /// Blocked while paused via [`compliance_pausable::require_not_paused`].
+    /// Blocked while paused via [`compliance_pausable::require_not_paused_or`].
     pub fn set_config_text(env: Env, admin: Address, text: String) -> Result<(), Error> {
         // Step 4 guard check
-        compliance_pausable::require_not_paused(&env, Error::ContractPaused)?;
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         Self::require_admin(&env, &admin)?;
 
         env.storage().persistent().set(&DataKey::ConfigText, &text);

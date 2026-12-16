@@ -6,11 +6,14 @@ use soroban_sdk::{
     vec, Address, Bytes, Env, String, Symbol,
 };
 
-/// Deploy and initialize a fresh `audit-log` instance; return its contract ID.
-fn deploy_audit_log(env: &Env) -> Address {
+/// Deploy and initialize a fresh `audit-log` instance that accepts records from
+/// `writer`; return its contract ID.
+fn deploy_audit_log(env: &Env, writer: &Address) -> Address {
     let admin = Address::generate(env);
     let id = env.register(AuditLog, ());
-    RealAuditLogClient::new(env, &id).initialize(&admin);
+    let client = RealAuditLogClient::new(env, &id);
+    client.initialize(&admin);
+    client.add_writer(&admin, writer);
     id
 }
 
@@ -39,7 +42,7 @@ fn test_proposal_and_approval_flow() {
     env.mock_all_auths();
 
     let (multisig_id, signers) = deploy_multisig(&env, 3, 2);
-    let audit_log_id = deploy_audit_log(&env);
+    let audit_log_id = deploy_audit_log(&env, &multisig_id);
 
     let multisig = MultisigAdminClient::new(&env, &multisig_id);
 
@@ -111,7 +114,7 @@ fn test_expired_proposal_audit_trail() {
     env.mock_all_auths();
 
     let (multisig_id, signers) = deploy_multisig(&env, 2, 2);
-    let audit_log_id = deploy_audit_log(&env);
+    let audit_log_id = deploy_audit_log(&env, &multisig_id);
 
     let multisig = MultisigAdminClient::new(&env, &multisig_id);
 
@@ -165,7 +168,7 @@ fn test_audit_entries_accumulate_across_proposals() {
     env.mock_all_auths();
 
     let (multisig_id, signers) = deploy_multisig(&env, 3, 2);
-    let audit_log_id = deploy_audit_log(&env);
+    let audit_log_id = deploy_audit_log(&env, &multisig_id);
 
     let multisig = MultisigAdminClient::new(&env, &multisig_id);
     let audit_log = AuditLogClient::new(&env, &audit_log_id);

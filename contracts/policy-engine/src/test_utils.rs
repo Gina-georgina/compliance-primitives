@@ -14,6 +14,10 @@ pub struct MockDenylist;
 
 #[contractimpl]
 impl MockDenylist {
+    pub fn interface_version(_env: Env) -> u32 {
+        crate::CHECK_INTERFACE_VERSION
+    }
+
     /// Mark `address` as denied.
     pub fn add_to_denylist(env: Env, address: Address) {
         env.storage().persistent().set(&address, &true);
@@ -25,37 +29,6 @@ impl MockDenylist {
             .persistent()
             .get::<Address, bool>(&address)
             .unwrap_or(false)
-    }
-
-    /// Set an optional amount limit for `address`.
-    ///
-    /// When set, `check_with_amount` returns `false` for any transfer whose
-    /// amount exceeds the stored limit.
-    pub fn set_amount_limit(env: Env, address: Address, limit: i128) {
-        env.storage().persistent().set(&(address, "limit"), &limit);
-    }
-
-    /// Amount-aware variant of `check`.
-    ///
-    /// Returns `true` iff the address is NOT denied and, if an amount limit is
-    /// configured for it, `amount` does not exceed that limit.
-    pub fn check_with_amount(env: Env, address: Address, amount: i128) -> bool {
-        if env
-            .storage()
-            .persistent()
-            .get::<Address, bool>(&address)
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        match env
-            .storage()
-            .persistent()
-            .get::<(Address, &str), i128>(&(address, "limit"))
-        {
-            Some(limit) => amount <= limit,
-            None => true,
-        }
     }
 }
 
@@ -72,6 +45,10 @@ pub struct MockJurisdiction;
 
 #[contractimpl]
 impl MockJurisdiction {
+    pub fn interface_version(_env: Env) -> u32 {
+        crate::CHECK_INTERFACE_VERSION
+    }
+
     /// Assign `code` to `address`.
     pub fn set_jurisdiction(env: Env, address: Address, code: String) {
         env.storage().persistent().set(&address, &code);
@@ -91,19 +68,6 @@ impl MockJurisdiction {
             Some(code) => allowed_codes.iter().any(|c| c == code),
             None => false,
         }
-    }
-
-    /// Amount-aware variant of `is_permitted_jurisdiction`.
-    ///
-    /// The amount is accepted for interface compatibility; jurisdiction
-    /// decisions here do not depend on it.
-    pub fn is_permitted_jurisdiction_with_amount(
-        env: Env,
-        address: Address,
-        allowed_codes: Vec<String>,
-        _amount: i128,
-    ) -> bool {
-        Self::is_permitted_jurisdiction(env, address, allowed_codes)
     }
 }
 
@@ -135,13 +99,5 @@ impl MockCircuitBreaker {
             .instance()
             .get::<bool, bool>(&true)
             .unwrap_or(false)
-    }
-
-    /// Amount-aware variant of `is_frozen`.
-    ///
-    /// The amount is accepted for interface compatibility; the frozen state
-    /// does not depend on it.
-    pub fn is_frozen_with_amount(env: Env, _amount: i128) -> bool {
-        Self::is_frozen(env)
     }
 }

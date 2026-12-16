@@ -69,11 +69,13 @@
 //! `add_to_allowlist` staying admin-only.
 #![no_std]
 
-extern crate alloc;
+#[cfg(test)]
+#[macro_use]
+extern crate std;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contractmeta, contracttype, token,
-    Address, Bytes, BytesN, Env, String, Symbol, Vec,
+    Address, Bytes, BytesN, Env, String, Vec,
 };
 
 contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -395,6 +397,9 @@ pub enum Error {
     MaxBalanceExceeded = 16,
     /// A transfer would add a new holder beyond the configured `MaxHolders`.
     MaxHoldersReached = 17,
+    /// `propose_upgrade` was called with a delay below
+    /// [`MIN_UPGRADE_DELAY_LEDGERS`].
+    UpgradeDelayTooShort = 18,
 }
 
 #[contract]
@@ -489,12 +494,15 @@ impl AllowlistToken {
     /// token.add_to_allowlist(&admin, &alice, &Some(expiry));
     /// token.add_to_allowlist(&admin, &bob, &None);
     /// ```
+    ///
+    /// Returns `Err(ContractPaused)` if the contract is currently paused.
     pub fn add_to_allowlist(
         env: Env,
         admin: Address,
         address: Address,
         expiration_ledger: Option<u32>,
     ) -> Result<(), Error> {
+        Self::reject_if_paused(&env)?;
         Self::require_admin(&env, &admin)?;
         if let Some(exp) = expiration_ledger {
             if exp < env.ledger().sequence() {
@@ -524,12 +532,15 @@ impl AllowlistToken {
 
     /// Add every address to the allowlist. Admin-only; each entry receives the
     /// same optional expiration ledger and an individual `AllowAdd` event.
+    ///
+    /// Returns `Err(ContractPaused)` if the contract is currently paused.
     pub fn add_multiple_to_allowlist(
         env: Env,
         admin: Address,
         addresses: Vec<Address>,
         expiration_ledger: Option<u32>,
     ) -> Result<(), Error> {
+        Self::reject_if_paused(&env)?;
         Self::require_admin(&env, &admin)?;
         if addresses.len() > MAX_BATCH_SIZE {
             return Err(Error::BatchTooLarge);
@@ -592,24 +603,21 @@ impl AllowlistToken {
             .instance()
             .get(&DataKey::DelegatedAdminPubKey)
             .ok_or(Error::DelegationNotConfigured)?;
-        let action = Symbol::new(&env, "add_to_allowlist");
         let message = Self::delegated_action_message(
             &env,
             &address,
-            &action,
+            b"add_to_allowlist",
             nonce,
             expiry,
             valid_until_ledger,
         );
-        match soroban_sdk::env::internal::Env::verify_sig_ed25519(
-            &env,
-            pubkey.to_object(),
-            message.to_object(),
-            signature.to_object(),
-        ) {
-            Ok(_) => {}
-            Err(_) => return Err(Error::NotAuthorized),
-        }
+        // Traps (reverting the whole call) when the signature is invalid.
+        env.crypto().ed25519_verify(&pubkey, &message, &signature);
+
+        // Burn the nonce so the signed payload cannot be replayed.
+        let nonce_key = DataKey::DelegatedNonce(admin.clone());
+        env.storage().persistent().set(&nonce_key, &nonce);
+        Self::extend_allowed_ttl(&env, &nonce_key);
         Self::write_allowlist_entry(&env, &address, None, &admin);
         AllowAdd { address, by: admin }.publish(&env);
         Ok(())
@@ -1274,8 +1282,8 @@ impl AllowlistToken {
     ///
     /// While paused:
     /// - `transfer` returns `Err(ContractPaused)`.
-    /// - `add_to_allowlist`, `add_to_allowlist_delegated`,
-    ///   `remove_from_allowlist`, and `remove_multiple_from_allowlist` return
+    /// - `add_to_allowlist`, `add_multiple_to_allowlist`,
+    ///   `add_to_allowlist_delegated`, `remove_from_allowlist`, and `remove_multiple_from_allowlist` return
     ///   `Err(ContractPaused)`.
     ///
     /// The following are deliberately **not** blocked by pause so that an
@@ -1360,7 +1368,7 @@ impl AllowlistToken {
         let (leaves, joins) =
             Self::holder_transition(&from, &to, amount, from_before, to_before);
         let count = Self::read_holder_count(&env);
-        let new_count = count.saturating_add(joins as u32).saturating_sub(leaves as u32);
+        let new_count = count.saturating_sub(leaves as u32).saturating_add(joins as u32);
         if joins {
             if let Some(max) = Self::read_max_holders(&env) {
                 if new_count > max {
@@ -1513,9 +1521,8 @@ impl AllowlistToken {
     /// Leaf hash: `sha256(0x00 || address_strkey)`. The `0x00` prefix keeps
     /// leaves and internal nodes in separate domains.
     fn merkle_leaf_hash(env: &Env, address: &Address) -> BytesN<32> {
-        let address_str = address.to_string().to_string();
         let mut preimage = Bytes::from_slice(env, &[0x00]);
-        preimage.append(&Bytes::from_slice(env, address_str.as_bytes()));
+        preimage.append(&address.to_string().to_bytes());
         env.crypto().sha256(&preimage).to_bytes()
     }
 
@@ -1656,28 +1663,39 @@ impl AllowlistToken {
     fn delegated_action_message(
         env: &Env,
         target: &Address,
-        action: &Symbol,
+        action: &[u8],
         nonce: u64,
         expiry: u64,
         valid_until_ledger: u32,
     ) -> Bytes {
         let mut message = Bytes::new(env);
         message.append(&Bytes::from_slice(env, b"allowlist-delegated-v2:"));
-        let target_str = target.to_string().to_string();
-        message.append(&Bytes::from_slice(env, target_str.as_bytes()));
+        message.append(&target.to_string().to_bytes());
         message.push_back(b':');
-        let action_str = action.to_string().to_string();
-        message.append(&Bytes::from_slice(env, action_str.as_bytes()));
+        message.append(&Bytes::from_slice(env, action));
         message.push_back(b':');
-        let nonce_str = alloc::format!("{nonce}");
-        message.append(&Bytes::from_slice(env, nonce_str.as_bytes()));
+        Self::append_decimal(&mut message, nonce);
         message.push_back(b':');
-        let expiry_str = alloc::format!("{expiry}");
-        message.append(&Bytes::from_slice(env, expiry_str.as_bytes()));
+        Self::append_decimal(&mut message, expiry);
         message.push_back(b':');
-        let valid_until_str = alloc::format!("{valid_until_ledger}");
-        message.append(&Bytes::from_slice(env, valid_until_str.as_bytes()));
+        Self::append_decimal(&mut message, u64::from(valid_until_ledger));
         message
+    }
+
+    /// Append `value` to `message` as ASCII decimal digits.
+    fn append_decimal(message: &mut Bytes, mut value: u64) {
+        // `u64::MAX` has 20 decimal digits.
+        let mut digits = [0u8; 20];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        message.extend_from_slice(&digits[start..]);
     }
 }
 

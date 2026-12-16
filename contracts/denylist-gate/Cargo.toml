@@ -16,6 +16,7 @@ soroban-sdk = { workspace = true }
 compliance-pausable = { workspace = true }
 
 [dev-dependencies]
+compliance-test-trace = { path = "../../crates/test-trace" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 compliance-pausable = { workspace = true, features = ["testutils"] }
 audit-log = { path = "../audit-log" }

@@ -1,6 +1,6 @@
 use super::*;
 use denylist_gate::{DenylistGate, DenylistGateClient};
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::testutils::{Address as _, Events as _};
 use soroban_sdk::Env;
 
 // ---------------------------------------------------------------------------
@@ -185,7 +185,7 @@ fn test_burn_from_reduces_balance_and_allowance() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_transfer_denied_emits_transfer_denied_event() {
+fn test_transfer_denied_event_reverts_with_the_call() {
     let env = Env::default();
     let (gate_admin, gate_id, token_admin, client) = setup(&env);
     let alice = Address::generate(&env);
@@ -194,11 +194,10 @@ fn test_transfer_denied_emits_transfer_denied_event() {
     client.mint(&token_admin, &alice, &1_000);
     DenylistGateClient::new(&env, &gate_id).add_to_denylist(&gate_admin, &alice);
 
-    let events_before = env.events().all().len();
-    let _ = client.try_transfer(&alice, &bob, &400);
-    // `TransferDenied` is published before the call reverts, so it is
-    // observable in the recorded event log even though state changes roll back.
-    assert_eq!(env.events().all().len(), events_before + 1);
+    let result = client.try_transfer(&alice, &bob, &400);
+    assert_eq!(result, Err(Ok(Error::DeniedByGate)));
+    // The failed call reverts, and its `TransferDenied` event reverts with it.
+    assert!(env.events().all().events().is_empty());
 }
 
 #[test]

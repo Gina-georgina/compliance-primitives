@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **policy-engine**: admin-gated `pause` and `unpause`, with `Paused` and
+  `Unpaused` events (#914).
+- **policy-engine**: `PolicyCreated` and `PolicyRemoved` events carrying the
+  policy id (#915).
+- **policy-engine**: `list_policies(start, limit)` returns policy ids in pages
+  of at most 20 (#916).
+
 - **allowlist-token**: `add_to_allowlist_until(admin, address, valid_until)`
   allowlists an address through ledger `valid_until` (inclusive). Expiry is
   enforced by both `is_allowed` and `transfer` (#756).
@@ -36,6 +43,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shared `compliance-ttl` values; public constant names are unchanged (#754).
 - **denylist-gate**: `add_to_denylist` uses the shared denylist TTL policy
   instead of constants local to the function (#754).
+
+### Fixed
+
+- The workspace builds and its tests pass again after several bad merges (#912).
+  The contract behavior restored or corrected along the way:
+  - **allowlist-token**: `add_to_allowlist_delegated` stores the accepted nonce
+    again, so a signed request can no longer be replayed. An invalid signature
+    now traps instead of returning `NotAuthorized`.
+  - **allowlist-token**: `add_to_allowlist` and `add_multiple_to_allowlist` are
+    blocked while paused.
+  - **denylist-gate**: `add_to_denylist` no longer traps by authorizing the
+    caller twice, and `check_pair` detects a denylisted receiver.
+  - **denylist-gate**, **jurisdiction-flag**: `is_compliant` uses the reason
+    codes defined by `compliance-check` (2 for denylisted, 3 for no
+    jurisdiction). Both previously returned 1.
+  - **jurisdiction-flag**: the documented timelocked `propose_upgrade`,
+    `commit_upgrade`, and `cancel_upgrade` replace `upgrade`, which had stopped
+    installing the new WASM.
+  - **circuit-breaker**: `freeze_for`, `freeze_scope`, `frozen_since`, and
+    `list_guardians` are back.
+- `budget-baselines.toml` holds measured values for the entry points whose
+  budget tests compared against the placeholder `1` (#912).
 
 ### allowlist-token
 

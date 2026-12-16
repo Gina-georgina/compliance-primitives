@@ -53,7 +53,7 @@ fn test_transfer_blocked_when_sender_denied() {
 #[test]
 fn test_gate_is_rechecked_on_every_transfer_not_cached() {
     let env = Env::default();
-    let (gate_admin, gate_id, client) = setup(&env);
+    let (gate_admin, gate_id, _breaker_admin, _breaker_id, client) = setup(&env);
     let alice = Address::generate(&env);
     let bob = Address::generate(&env);
 

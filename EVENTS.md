@@ -584,6 +584,56 @@ data   : "Paused" | "Unpaused"   (Symbol)
 
 ---
 
+### `policy-engine`
+
+#### `PolicyCreated`
+
+Emitted by `create_policy` when a named policy is created.
+
+```
+topics : ["policy_created", <policy_id: Symbol>]
+data   : { "admin": <Address> }
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `policy_id` | `Symbol` | topic | Id (name) of the new policy |
+| `admin` | `Address` | data | Admin that created the policy |
+
+#### `PolicyRemoved`
+
+Emitted by `remove_policy` when a named policy is removed.
+
+```
+topics : ["policy_removed", <policy_id: Symbol>]
+data   : { "admin": <Address> }
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `policy_id` | `Symbol` | topic | Id (name) of the removed policy |
+| `admin` | `Address` | data | Admin that removed the policy |
+
+#### `Paused`
+
+Emitted by `pause`. Nothing is emitted if the engine is already paused.
+
+```
+topics : ["paused", <admin: Address>]
+data   : {}
+```
+
+#### `Unpaused`
+
+Emitted by `unpause`. Nothing is emitted if the engine is not paused.
+
+```
+topics : ["unpaused", <admin: Address>]
+data   : {}
+```
+
+---
+
 ## Cross-contract event ordering guarantees
 
 There are none. Each contract emits events only for its own state changes.

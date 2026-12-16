@@ -27,6 +27,7 @@ fn record_extends_entry_ttl() {
     let id = env.register(AuditLog, ());
     let client = AuditLogClient::new(&env, &id);
     client.initialize(&admin);
+    client.add_writer(&admin, &admin);
     let kind = Symbol::new(&env, "deny_add");
     for index in 0..2u64 {
         client.record(&admin, &kind, &admin, &String::from_str(&env, "x"));

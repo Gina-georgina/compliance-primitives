@@ -82,8 +82,8 @@ fn test_transfer_blocked_when_jurisdiction_check_fails() {
     let bob = Address::generate(&env);
 
     let j_client = JurisdictionFlagClient::new(&env, &jurisdiction_id);
-    // Set alice to a non-permitted jurisdiction ("UK")
-    j_client.set_jurisdiction(&jurisdiction_issuer, &alice, &String::from_str(&env, "UK"));
+    // Set alice to a non-permitted jurisdiction ("GB")
+    j_client.set_jurisdiction(&jurisdiction_issuer, &alice, &String::from_str(&env, "GB"));
 
     client.mint(&alice, &1_000);
 

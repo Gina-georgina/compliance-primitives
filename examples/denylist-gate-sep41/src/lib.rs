@@ -306,11 +306,9 @@ impl Sep41GatedToken {
             .ok_or(Error::NotInitialized)?;
         let gate = GateClient::new(env, &gate_address);
         if !gate.check(from) || !gate.check(to) {
-            // Emit a small diagnostic event before returning the error.
-            // Unlike allowlist-token's Ok(false) pattern, we let the error
-            // revert the call — the event is emitted here before returning
-            // so the caller can observe it in test output even though the
-            // invocation reverts.
+            // Unlike allowlist-token's Ok(false) pattern, the error reverts
+            // the call. The event reverts with it, so it only shows up in
+            // diagnostic traces, never in the ledger's contract events.
             TransferDenied {
                 from: from.clone(),
                 to: to.clone(),

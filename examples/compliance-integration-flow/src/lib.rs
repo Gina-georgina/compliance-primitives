@@ -52,32 +52,15 @@ use soroban_sdk::{contractclient, contracterror, symbol_short, Address, Env, Sym
 pub enum FlowError {
     /// The circuit breaker is frozen; no transfer may proceed.
     CircuitBreakerFrozen = 1,
-    /// The policy engine implements an incompatible interface version.
-    IncompatibleInterfaceVersion = 2,
 }
 
 // ---------------------------------------------------------------------------
 // Minimal cross-contract client interfaces for the composed contracts.
 // ---------------------------------------------------------------------------
 
-/// Result of a compliance check: whether the action is allowed, plus a
-/// reason code explaining the verdict (see #807).
-#[soroban_sdk::contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckResult {
-    pub allowed: bool,
-    pub code: u32,
-}
-
-/// Interface version this example is compiled against. Callers must verify
-/// `interface_version()` matches before invoking compliance checks (#808).
-pub const COMPLIANCE_INTERFACE_VERSION: u32 = 2;
-
 #[contractclient(name = "PolicyEngineClient")]
 pub trait PolicyEngineInterface {
-    /// Returns the interface version implemented by the deployed contract.
-    fn interface_version(env: Env) -> u32;
-    fn evaluate(env: Env, from: Address, to: Address) -> CheckResult;
+    fn evaluate(env: Env, from: Address, to: Address) -> bool;
 }
 
 #[contractclient(name = "CircuitBreakerClient")]
@@ -120,32 +103,17 @@ pub fn execute_transfer(
 
     let policy = PolicyEngineClient::new(env, policy_engine);
 
-    // Verify the deployed implementer speaks the interface version we expect
-    // before calling into it (#808).
-    if policy.interface_version() != COMPLIANCE_INTERFACE_VERSION {
-        audit.record(
-            audit_source,
-            &symbol_short!("halted"),
-            from,
-            &soroban_sdk::String::from_str(env, "incompatible interface version"),
-        );
-        return Err(FlowError::IncompatibleInterfaceVersion);
-    }
+    let allowed = policy.evaluate(from, to);
 
-    let result = policy.evaluate(from, to);
-
+    let outcome = if allowed { symbol_short!("allowed") } else { symbol_short!("blocked") };
     audit.record(
         audit_source,
-        if result.allowed {
-            &symbol_short!("allowed")
-        } else {
-            &symbol_short!("blocked")
-        },
+        &outcome,
         to,
         &soroban_sdk::String::from_str(env, "policy evaluation"),
     );
 
-    Ok(result.allowed)
+    Ok(allowed)
 }
 
 #[cfg(test)]

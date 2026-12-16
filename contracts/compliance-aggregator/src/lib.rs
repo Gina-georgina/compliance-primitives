@@ -149,33 +149,36 @@
 //!
 //! ## Trait versioning and migration
 //!
-//! The shared `compliance-check` trait returns `CheckResult { allowed, code }`
-//! and requires an `interface_version()` method. This aggregator is built
-//! against interface version [`COMPLIANCE_CHECK_INTERFACE_VERSION`] (currently
-//! `2`). Before invoking any registered primitive's check, the aggregator
-//! calls that primitive's `interface_version()` and refuses the call with
-//! `Error::IncompatibleInterfaceVersion` if it does not match. This prevents
-//! silently misdecoding a primitive that still returns a bare `bool` (version
-//! `1`) or a future shape.
+//! This aggregator is built against `compliance-check` interface version
+//! [`COMPLIANCE_CHECK_INTERFACE_VERSION`] (currently `2`). Before calling a
+//! registered `denylist-gate`, `jurisdiction-flag` or `allowlist-token`, it
+//! reads that primitive's `interface_version()` and refuses the call with
+//! `Error::IncompatibleInterfaceVersion` if it does not match. The
+//! `circuit-breaker` does not implement the shared trait, so it is not
+//! version-checked.
 //!
 //! Migration steps when the trait version changes:
 //!
 //! 1. Upgrade every registered primitive (`denylist-gate`,
-//!    `jurisdiction-flag`, `circuit-breaker`) to a release implementing the
-//!    new `interface_version()` and `CheckResult` shape.
-//! 2. Bump [`COMPLIANCE_CHECK_INTERFACE_VERSION`] here and rebuild/upgrade
-//!    this aggregator.
+//!    `jurisdiction-flag`, `allowlist-token`) to a release implementing the
+//!    new version.
+//! 2. Bump `compliance_check::INTERFACE_VERSION` and rebuild/upgrade this
+//!    aggregator.
 //! 3. Consumers reading `CheckResult` must tolerate the new `code` field;
 //!    `code == 0` means "no reason code".
 //!
-//! The per-check `code` is propagated verbatim from the primitive's
-//! `CheckResult.code`; the circuit-breaker check (which does not use the
-//! shared trait) always reports `code == 0`.
+//! The primitives' check functions return a bare `bool`, so the aggregator
+//! fills in the per-check `code` with the matching `compliance-check` reason
+//! code. The circuit-breaker check always reports `code == 0`.
 #![no_std]
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contractmeta, contracttype, Address,
     BytesN, Env, String, Vec,
+};
+
+use compliance_check::{
+    CODE_ALLOWED, CODE_DENYLISTED, CODE_NOT_ALLOWLISTED, CODE_NO_JURISDICTION,
 };
 
 // #809: embed crate version and source repository URL in the deployed WASM so
@@ -191,18 +194,14 @@ contractmeta!(key = "source", val = "https://github.com/stellar/soroban-contract
 /// The `ComplianceCheck` trait interface version this aggregator was built
 /// against. Callers and implementers must agree on this value; see the
 /// "Trait versioning" section of the module docs for the migration rules.
-pub const COMPLIANCE_CHECK_INTERFACE_VERSION: u32 = 2;
+pub const COMPLIANCE_CHECK_INTERFACE_VERSION: u32 = compliance_check::INTERFACE_VERSION;
 
 /// Subset of the `denylist-gate` interface that this aggregator uses.
 /// Must match the actual contract's exported function signature exactly.
-///
-/// `check` returns the shared `compliance-check` `CheckResult`
-/// (`{ allowed, code }`); the aggregator propagates `code` into its own
-/// per-check breakdown.
 #[soroban_sdk::contractclient(name = "DenylistGateClient")]
 pub trait DenylistGateInterface {
     fn interface_version(env: Env) -> u32;
-    fn check(env: Env, address: Address) -> CheckResult;
+    fn check(env: Env, address: Address) -> bool;
 }
 
 /// Subset of the `jurisdiction-flag` interface that this aggregator uses.
@@ -210,27 +209,22 @@ pub trait DenylistGateInterface {
 #[soroban_sdk::contractclient(name = "JurisdictionFlagClient")]
 pub trait JurisdictionFlagInterface {
     fn interface_version(env: Env) -> u32;
-    fn is_permitted_jurisdiction(env: Env, address: Address, allowed_codes: Vec<String>) -> CheckResult;
+    fn is_permitted_jurisdiction(env: Env, address: Address, allowed_codes: Vec<String>) -> bool;
 }
 
 /// Subset of the `circuit-breaker` interface that this aggregator uses.
 /// Must match the actual contract's exported function signature exactly.
 #[soroban_sdk::contractclient(name = "CircuitBreakerClient")]
 pub trait CircuitBreakerInterface {
-    fn interface_version(env: Env) -> u32;
     fn is_frozen(env: Env) -> bool;
 }
 
-/// Result shape returned by the shared `compliance-check` trait. Mirrors
-/// `compliance_check::CheckResult` so the aggregator can decode the value
-/// returned by a primitive without depending on the trait crate at runtime.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PrimitiveCheckResult {
-    /// `true` if the address passed the check.
-    pub allowed: bool,
-    /// Reason code explaining the outcome (see the `compliance-check` crate).
-    pub code: u32,
+/// Subset of the `allowlist-token` interface that this aggregator uses.
+/// Must match the actual contract's exported function signature exactly.
+#[soroban_sdk::contractclient(name = "AllowlistTokenClient")]
+pub trait AllowlistTokenInterface {
+    fn interface_version(env: Env) -> u32;
+    fn is_allowed(env: Env, address: Address) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -334,9 +328,8 @@ pub struct CheckResult {
     pub check: CheckKind,
     /// `true` if the address passed the check, `false` if it failed.
     pub passed: bool,
-    /// Reason code propagated from the primitive's `CheckResult.code`.
-    /// `0` means "no reason code" (e.g. the circuit-breaker check, which
-    /// does not use the shared trait).
+    /// `compliance-check` reason code for the outcome. `0` means the check
+    /// passed, or that it has no reason code (the circuit-breaker check).
     pub code: u32,
 }
 
@@ -630,27 +623,6 @@ impl ComplianceAggregator {
         Ok(())
     }
 
-    /// Register or replace the `allowlist-token` contract address. Admin-only.
-    pub fn set_allowlist(env: Env, admin: Address, allowlist: Address) -> Result<(), Error> {
-        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
-        Self::require_admin(&env, &admin)?;
-        env.storage()
-            .instance()
-            .set(&DataKey::AllowlistToken, &allowlist);
-        extend_instance_ttl(&env);
-        AllowlistTokenSet { allowlist }.publish(&env);
-        Ok(())
-    }
-
-    /// Unregister the `allowlist-token` check. Admin-only.
-    pub fn clear_allowlist(env: Env, admin: Address) -> Result<(), Error> {
-        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
-        Self::require_admin(&env, &admin)?;
-        env.storage().instance().remove(&DataKey::AllowlistToken);
-        extend_instance_ttl(&env);
-        Ok(())
-    }
-
     /// Upgrade the contract WASM. Admin-only.
     ///
     /// Swaps the code behind this contract ID to `new_wasm_hash` (which must
@@ -731,9 +703,7 @@ impl ComplianceAggregator {
             Some(addr) => addr,
             None => return Ok(None),
         };
-        let client = CircuitBreakerClient::new(env, &breaker_addr);
-        Self::verify_interface_version(&client.interface_version())?;
-        let frozen = client.is_frozen();
+        let frozen = CircuitBreakerClient::new(env, &breaker_addr).is_frozen();
         Ok(Some(CheckResult {
             check: CheckKind::CircuitBreaker,
             passed: !frozen,
@@ -745,11 +715,50 @@ impl ComplianceAggregator {
     /// version this aggregator was built against. Returns
     /// `Error::IncompatibleInterfaceVersion` on mismatch so callers fail
     /// loudly instead of silently misdecoding the primitive's result.
-    fn verify_interface_version(actual: &u32) -> Result<(), Error> {
-        if *actual != COMPLIANCE_CHECK_INTERFACE_VERSION {
+    fn verify_interface_version(actual: u32) -> Result<(), Error> {
+        if actual != COMPLIANCE_CHECK_INTERFACE_VERSION {
             return Err(Error::IncompatibleInterfaceVersion);
         }
         Ok(())
+    }
+
+    /// Run the denylist check for one address.
+    fn run_denylist(env: &Env, gate: &Address, address: &Address) -> Result<CheckResult, Error> {
+        let client = DenylistGateClient::new(env, gate);
+        Self::verify_interface_version(client.interface_version())?;
+        Ok(Self::check_result(CheckKind::Denylist, client.check(address)))
+    }
+
+    /// Run the jurisdiction check for one address. An erroring call (e.g. an
+    /// empty allowed list) counts as a failed check.
+    fn run_jurisdiction(
+        env: &Env,
+        flag: &Address,
+        address: &Address,
+        allowed: &Vec<String>,
+    ) -> Result<CheckResult, Error> {
+        let client = JurisdictionFlagClient::new(env, flag);
+        Self::verify_interface_version(client.interface_version())?;
+        let passed = matches!(client.try_is_permitted_jurisdiction(address, allowed), Ok(Ok(true)));
+        Ok(Self::check_result(CheckKind::Jurisdiction, passed))
+    }
+
+    /// Run the allowlist check for one address.
+    fn run_allowlist(env: &Env, allowlist: &Address, address: &Address) -> Result<CheckResult, Error> {
+        let client = AllowlistTokenClient::new(env, allowlist);
+        Self::verify_interface_version(client.interface_version())?;
+        Ok(Self::check_result(CheckKind::Allowlist, client.is_allowed(address)))
+    }
+
+    /// Build a [`CheckResult`] carrying the reason code for `check`.
+    fn check_result(check: CheckKind, passed: bool) -> CheckResult {
+        let code = match (passed, check) {
+            (true, _) | (_, CheckKind::CircuitBreaker) => CODE_ALLOWED,
+            (_, CheckKind::Denylist) => CODE_DENYLISTED,
+            (_, CheckKind::Jurisdiction) => CODE_NO_JURISDICTION,
+            (_, CheckKind::Allowlist) => CODE_NOT_ALLOWLISTED,
+        };
+        CheckResult { check, passed, code }
     }
 
     // -----------------------------------------------------------------------
@@ -788,54 +797,24 @@ impl ComplianceAggregator {
         }
 
         // -- denylist-gate check --
-        if let Some(gate_addr) = env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate) {
-            let client = DenylistGateClient::new(&env, &gate_addr);
-            Self::verify_interface_version(&client.interface_version())?;
-            let primitive = client.check(&address);
-            all_passed = all_passed && primitive.allowed;
-            results.push_back(CheckResult {
-                check: CheckKind::Denylist,
-                passed: primitive.allowed,
-                code: primitive.code,
-            });
+        if let Some(gate) = env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate) {
+            let result = Self::run_denylist(&env, &gate, &address)?;
+            all_passed = all_passed && result.passed;
+            results.push_back(result);
         }
 
         // -- jurisdiction-flag check --
-        if let Some(flag_addr) = env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag) {
-            let client = JurisdictionFlagClient::new(&env, &flag_addr);
-            let passed = matches!(client.try_is_permitted_jurisdiction(&address, &allowed_jurisdictions), Ok(Ok(true)));
-            all_passed = all_passed && passed;
-            results.push_back(Self::check_result(CheckKind::Jurisdiction, passed));
+        if let Some(flag) = env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag) {
+            let result = Self::run_jurisdiction(&env, &flag, &address, &allowed_jurisdictions)?;
+            all_passed = all_passed && result.passed;
+            results.push_back(result);
         }
 
         // -- allowlist-token check --
-        if let Some(allowlist_addr) = env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken) {
-            let passed = AllowlistTokenClient::new(&env, &allowlist_addr).is_allowed(&address);
-            all_passed = all_passed && passed;
-            results.push_back(Self::check_result(CheckKind::Allowlist, passed));
-        }
-
-        // -- allowlist-token check --
-        if let Some(allowlist_addr) = env
-            .storage()
-            .instance()
-            .get::<DataKey, Address>(&DataKey::AllowlistToken)
-        {
-            let client = JurisdictionFlagClient::new(&env, &flag_addr);
-            Self::verify_interface_version(&client.interface_version())?;
-            let (passed, code) = match client
-                .try_is_permitted_jurisdiction(&address, &allowed_jurisdictions)
-            {
-                Ok(Ok(primitive)) => (primitive.allowed, primitive.code),
-                // A failed or erroring call counts as a failure with no code.
-                _ => (false, 0),
-            };
-            all_passed = all_passed && passed;
-            results.push_back(CheckResult {
-                check: CheckKind::Allowlist,
-                passed,
-                code,
-            });
+        if let Some(allowlist) = env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken) {
+            let result = Self::run_allowlist(&env, &allowlist, &address)?;
+            all_passed = all_passed && result.passed;
+            results.push_back(result);
         }
 
         if results.is_empty() {
@@ -889,6 +868,8 @@ impl ComplianceAggregator {
             .storage()
             .instance()
             .get::<DataKey, Address>(&DataKey::JurisdictionFlag);
+        let allowlist_addr: Option<Address> =
+            env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken);
 
         if breaker.is_none() && gate_addr.is_none() && flag_addr.is_none() && allowlist_addr.is_none() {
             return Err(Error::NoChecksRegistered);
@@ -909,33 +890,22 @@ impl ComplianceAggregator {
             }
 
             if all_passed {
-                if let Some(ref ga) = gate_addr {
-                    let client = DenylistGateClient::new(&env, ga);
-                    Self::verify_interface_version(&client.interface_version())?;
-                    let primitive = client.check(&address);
-                    all_passed = all_passed && primitive.allowed;
-                    results.push_back(CheckResult {
-                        check: CheckKind::Denylist,
-                        passed: primitive.allowed,
-                        code: primitive.code,
-                    });
+                if let Some(ref gate) = gate_addr {
+                    let result = Self::run_denylist(&env, gate, &address)?;
+                    all_passed = all_passed && result.passed;
+                    results.push_back(result);
                 }
 
-                if let Some(ref fa) = flag_addr {
-                    let client = JurisdictionFlagClient::new(&env, fa);
-                    Self::verify_interface_version(&client.interface_version())?;
-                    let (passed, code) = match client
-                        .try_is_permitted_jurisdiction(&address, &allowed_jurisdictions)
-                    {
-                        Ok(Ok(primitive)) => (primitive.allowed, primitive.code),
-                        _ => (false, 0),
-                    };
-                    all_passed = all_passed && passed;
-                    results.push_back(CheckResult {
-                        check: CheckKind::Allowlist,
-                        passed,
-                        code,
-                    });
+                if let Some(ref flag) = flag_addr {
+                    let result = Self::run_jurisdiction(&env, flag, &address, &allowed_jurisdictions)?;
+                    all_passed = all_passed && result.passed;
+                    results.push_back(result);
+                }
+
+                if let Some(ref allowlist) = allowlist_addr {
+                    let result = Self::run_allowlist(&env, allowlist, &address)?;
+                    all_passed = all_passed && result.passed;
+                    results.push_back(result);
                 }
             }
 
@@ -989,7 +959,7 @@ impl ComplianceAggregator {
             return Err(Error::BatchTooLarge);
         }
 
-        let breaker: Option<CheckResult> = Self::circuit_breaker_result(&env);
+        let breaker: Option<CheckResult> = Self::circuit_breaker_result(&env)?;
         let gate_addr: Option<Address> = env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate);
         let flag_addr: Option<Address> = env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag);
         let allowlist_addr: Option<Address> =
@@ -1005,27 +975,19 @@ impl ComplianceAggregator {
             let mut all_passed = breaker.as_ref().map_or(true, |result| result.passed);
 
             if all_passed {
-            if let Some(ref ga) = gate_addr {
-                let client = DenylistGateClient::new(&env, ga);
-                Self::verify_interface_version(&client.interface_version())?;
-                all_passed = all_passed && client.check(&address).allowed;
+                if let Some(ref gate) = gate_addr {
+                    all_passed = Self::run_denylist(&env, gate, &address)?.passed;
+                }
             }
-
-            if let Some(ref fa) = flag_addr {
-                let client = JurisdictionFlagClient::new(&env, fa);
-                Self::verify_interface_version(&client.interface_version())?;
-                all_passed = all_passed
-                    && match client
-                        .try_is_permitted_jurisdiction(&address, &allowed_jurisdictions)
-                    {
-                        Ok(Ok(primitive)) => primitive.allowed,
-                        _ => false,
-                    };
+            if all_passed {
+                if let Some(ref flag) = flag_addr {
+                    all_passed =
+                        Self::run_jurisdiction(&env, flag, &address, &allowed_jurisdictions)?.passed;
+                }
             }
-
+            if all_passed {
                 if let Some(ref allowlist) = allowlist_addr {
-                    let client = AllowlistTokenClient::new(&env, allowlist);
-                    all_passed = all_passed && client.is_allowed(&address);
+                    all_passed = Self::run_allowlist(&env, allowlist, &address)?.passed;
                 }
             }
 
@@ -1048,7 +1010,9 @@ impl ComplianceAggregator {
         Ok(())
     }
 
-    fn failure_for_checks(checks: &Vec<CheckResult>) -> Option<CheckFailure> {
+    /// Collect one [`CheckFailure`] per failed check, in evaluation order.
+    fn failures_for_results(env: &Env, checks: &Vec<CheckResult>) -> Vec<CheckFailure> {
+        let mut failures = Vec::new(env);
         for check in checks.iter() {
             if !check.passed {
                 let code = match check.check {
@@ -1057,33 +1021,10 @@ impl ComplianceAggregator {
                     CheckKind::CircuitBreaker => CheckFailureCode::CircuitBreakerFrozen,
                     CheckKind::Allowlist => CheckFailureCode::NotAllowlisted,
                 };
-                return Some(CheckFailure {
-                    source: check.check,
-                    code,
-                });
+                failures.push_back(CheckFailure { source: check.check, code });
             }
         }
-        None
-    }
-
-    fn check_kind_symbol(env: &Env, source: CheckKind) -> Symbol {
-        match source {
-            CheckKind::Denylist => Symbol::new(env, "Denylist"),
-            CheckKind::Jurisdiction => Symbol::new(env, "Jurisdiction"),
-            CheckKind::CircuitBreaker => Symbol::new(env, "CircuitBreaker"),
-            CheckKind::Allowlist => Symbol::new(env, "Allowlist"),
-        }
-    }
-
-    fn check_failure_code_symbol(env: &Env, code: CheckFailureCode) -> Symbol {
-        match code {
-            CheckFailureCode::Denylisted => Symbol::new(env, "Denylisted"),
-            CheckFailureCode::JurisdictionNotPermitted => {
-                Symbol::new(env, "JurisdictionNotPermitted")
-            }
-            CheckFailureCode::CircuitBreakerFrozen => Symbol::new(env, "CircuitBreakerFrozen"),
-            CheckFailureCode::NotAllowlisted => Symbol::new(env, "NotAllowlisted"),
-        }
+        failures
     }
 }
 

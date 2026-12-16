@@ -85,7 +85,7 @@ fn test_compliance_officer_view_tracks_assignment_and_revocation() {
 #[test]
 fn bench_add_to_denylist_with_and_without_audit_log() {
     let env = Env::default();
-    let (admin, _gate_id, client) = setup(&env);
+    let (admin, gate_id, client) = setup(&env);
     let without_audit = Address::generate(&env);
     env.cost_estimate().budget().reset_default();
     client.add_to_denylist(&admin, &without_audit);
@@ -94,7 +94,9 @@ fn bench_add_to_denylist_with_and_without_audit_log() {
 
     let audit_admin = Address::generate(&env);
     let audit_id = env.register(audit_log::AuditLog, ());
-    audit_log::AuditLogClient::new(&env, &audit_id).initialize(&audit_admin);
+    let audit_client = audit_log::AuditLogClient::new(&env, &audit_id);
+    audit_client.initialize(&audit_admin);
+    audit_client.add_writer(&audit_admin, &gate_id);
     client.set_audit_log(&admin, &audit_id);
     let with_audit = Address::generate(&env);
     env.cost_estimate().budget().reset_default();
@@ -252,12 +254,12 @@ fn test_remove_multiple_from_denylist_removes_all_and_emits_events() {
     let alice = Address::generate(&env);
     let bob = Address::generate(&env);
 
-    env.storage()
-        .persistent()
-        .set(&DataKey::Denied(alice.clone()), &true);
-    env.storage()
-        .persistent()
-        .set(&DataKey::Denied(bob.clone()), &true);
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&DataKey::Denied(alice.clone()), &true);
+    });
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&DataKey::Denied(bob.clone()), &true);
+    });
 
     client.remove_multiple_from_denylist(&admin, &vec![&env, alice.clone(), bob.clone()]);
 
@@ -287,10 +289,9 @@ fn test_proposal_lifecycle_events_include_payloads() {
     let (admin, contract_id, client) = setup(&env);
     let proposed_admin = Address::generate(&env);
     let new_wasm = soroban_sdk::BytesN::from_array(&env, &[7; 32]);
-    let activated_at = u64::from(env.ledger().sequence()) + 10;
+    let activated_at = u64::from(env.ledger().sequence()) + u64::from(MIN_UPGRADE_DELAY_LEDGERS);
 
     client.propose_admin(&admin, &proposed_admin);
-    client.propose_upgrade(&admin, &new_wasm, &10);
 
     compliance_test_trace::assert_events_eq(
         &env,
@@ -307,6 +308,16 @@ fn test_proposal_lifecycle_events_include_payloads() {
                     .into_val(&env),
                 Map::<Symbol, Val>::new(&env).into_val(&env),
             ),
+        ],
+    );
+
+    client.propose_upgrade(&admin, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+
+    compliance_test_trace::assert_events_eq(
+        &env,
+        &env.events().all(),
+        &vec![
+            &env,
             (
                 contract_id,
                 (Symbol::new(&env, "upgrade_proposed"), admin.clone()).into_val(&env),
@@ -330,25 +341,26 @@ fn test_cancel_events_are_emitted_for_pending_proposals() {
     let proposed_admin = Address::generate(&env);
     let new_wasm = soroban_sdk::BytesN::from_array(&env, &[9; 32]);
     client.propose_admin(&admin, &proposed_admin);
-    client.propose_upgrade(&admin, &new_wasm, &10);
+    client.propose_upgrade(&admin, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS);
 
     client.cancel_admin_proposal(&admin);
-    client.cancel_upgrade(&admin);
-
-    let events = env.events().all();
-    let (_, admin_topics, admin_data) = events.get_unchecked(3);
+    let events = compliance_test_trace::decoded_events(&env);
+    let (_, admin_topics, admin_data) = events.last().unwrap();
     assert_eq!(
         admin_topics,
         (Symbol::new(&env, "admin_proposal_cancelled"), admin.clone()).into_val(&env)
     );
-    assert_eq!(admin_data, Map::<Symbol, Val>::new(&env).into_val(&env));
-    let (_, upgrade_topics, upgrade_data) = events.get_unchecked(4);
+    compliance_test_trace::assert_val_eq(&env, &admin_data, &Map::<Symbol, Val>::new(&env).into_val(&env));
+
+    client.cancel_upgrade(&admin);
+    let events = compliance_test_trace::decoded_events(&env);
+    let (_, upgrade_topics, upgrade_data) = events.last().unwrap();
     assert_eq!(
         upgrade_topics,
         (Symbol::new(&env, "upgrade_cancelled"), admin).into_val(&env)
     );
-    assert_eq!(upgrade_data, Map::<Symbol, Val>::new(&env).into_val(&env));
-    assert_eq!(events.get_unchecked(3).0, contract_id);
+    compliance_test_trace::assert_val_eq(&env, &upgrade_data, &Map::<Symbol, Val>::new(&env).into_val(&env));
+    assert_eq!(events.last().unwrap().0, contract_id);
 }
 
 #[test]
@@ -376,14 +388,14 @@ fn test_remove_multiple_from_denylist_empty_vec_is_noop() {
 #[test]
 fn test_remove_multiple_from_denylist_batch_limit_succeeds() {
     let env = Env::default();
-    let (admin, _contract_id, client) = setup(&env);
+    let (admin, contract_id, client) = setup(&env);
     let mut addresses: Vec<Address> = Vec::new(&env);
 
     for _ in 0..MAX_BATCH_SIZE {
         let address = Address::generate(&env);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Denied(address.clone()), &true);
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(&DataKey::Denied(address.clone()), &true);
+        });
         addresses.push_back(address);
     }
 
@@ -398,14 +410,14 @@ fn test_remove_multiple_from_denylist_batch_limit_succeeds() {
 #[test]
 fn test_remove_multiple_from_denylist_over_batch_limit_rejected() {
     let env = Env::default();
-    let (admin, _contract_id, client) = setup(&env);
+    let (admin, contract_id, client) = setup(&env);
     let mut addresses: Vec<Address> = Vec::new(&env);
 
     for _ in 0..(MAX_BATCH_SIZE + 1) {
         let address = Address::generate(&env);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Denied(address.clone()), &true);
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(&DataKey::Denied(address.clone()), &true);
+        });
         addresses.push_back(address);
     }
 
@@ -749,7 +761,6 @@ mod admin_transfer {
 
         assert_eq!(client.get_admin(), admin);
         client.transfer_admin(&admin, &new_admin);
-        assert_eq!(client.get_admin(), new_admin);
 
         assert_eq!(
             env.events().all(),
@@ -767,6 +778,7 @@ mod admin_transfer {
                 ),
             ]
         );
+        assert_eq!(client.get_admin(), new_admin);
 
         let mallory = Address::generate(&env);
         client.add_to_denylist(&new_admin, &mallory);
@@ -888,22 +900,19 @@ fn test_clear_audit_log_emits_audit_log_cleared_event() {
 
     client.clear_audit_log(&admin);
 
+    let events = compliance_test_trace::decoded_events(&env);
     assert_eq!(client.get_audit_log(), None);
-    let events = env.events().all();
     let (id, topics, data) = events.last().unwrap();
     assert_eq!(id, contract_id);
     assert_eq!(
         topics,
         (Symbol::new(&env, "audit_log_cleared"), admin.clone()).into_val(&env)
     );
-    assert_eq!(
-        data,
-        Map::<Symbol, Val>::from_array(
+    compliance_test_trace::assert_val_eq(&env, &data, &Map::<Symbol, Val>::from_array(
             &env,
             [(Symbol::new(&env, "previous"), Some(audit_log).into_val(&env))],
         )
-        .into_val(&env)
-    );
+        .into_val(&env));
 }
 
 #[test]
@@ -913,23 +922,20 @@ fn test_clear_audit_log_without_audit_log_emits_none_previous() {
 
     client.clear_audit_log(&admin);
 
-    let events = env.events().all();
+    let events = compliance_test_trace::decoded_events(&env);
     let (_, topics, data) = events.last().unwrap();
     assert_eq!(
         topics,
         (Symbol::new(&env, "audit_log_cleared"), admin).into_val(&env)
     );
-    assert_eq!(
-        data,
-        Map::<Symbol, Val>::from_array(
+    compliance_test_trace::assert_val_eq(&env, &data, &Map::<Symbol, Val>::from_array(
             &env,
             [(
                 Symbol::new(&env, "previous"),
                 Option::<Address>::None.into_val(&env),
             )],
         )
-        .into_val(&env)
-    );
+        .into_val(&env));
 }
 
 #[test]

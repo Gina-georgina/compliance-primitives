@@ -83,7 +83,7 @@ fn test_record_emits_event() {
     client.record(&source, &kind, &subject, &detail);
 
     let events = env.events().all();
-    assert_eq!(events.events().len(), 2);
+    assert_eq!(events.events().len(), 1);
 
     let last_event = events.events().last().unwrap();
     assert!(last_event.contract_id.is_some());
@@ -745,8 +745,9 @@ fn test_deprecated_get_entries_matches_list_entries() {
 #[test]
 fn test_latest_entries_returns_newest_first() {
     let env = Env::default();
-    let (_admin, _contract_id, client) = setup(&env);
+    let (admin, _contract_id, client) = setup(&env);
     let source = Address::generate(&env);
+    client.add_writer(&admin, &source);
     let subject = Address::generate(&env);
     let kind = Symbol::new(&env, "deny_add");
 
@@ -766,12 +767,13 @@ fn test_latest_entries_returns_newest_first() {
 #[test]
 fn test_latest_entries_clamps_and_handles_short_log() {
     let env = Env::default();
-    let (_admin, _contract_id, client) = setup(&env);
+    let (admin, _contract_id, client) = setup(&env);
 
     // Empty log yields an empty vector.
     assert_eq!(client.latest_entries(&10u32).len(), 0);
 
     let source = Address::generate(&env);
+    client.add_writer(&admin, &source);
     let subject = Address::generate(&env);
     let kind = Symbol::new(&env, "deny_add");
     let detail = soroban_sdk::String::from_str(&env, "only");

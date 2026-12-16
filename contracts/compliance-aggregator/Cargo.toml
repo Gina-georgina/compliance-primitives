@@ -18,6 +18,7 @@ compliance-pausable = { workspace = true }
 compliance-check = { workspace = true }
 
 [dev-dependencies]
+compliance-test-trace = { path = "../../crates/test-trace" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 denylist-gate = { path = "../denylist-gate", features = ["testutils"] }
 jurisdiction-flag = { path = "../jurisdiction-flag", features = ["testutils"] }

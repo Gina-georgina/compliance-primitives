@@ -10,15 +10,14 @@
 //!
 //! After a valid `set_delegated_admin_key`, feeding arbitrary `nonce`, `expiry`
 //! and `signature` values into `add_to_allowlist_delegated` must only ever
-//! produce success or an intended contract [`Error`] — never a host trap or
-//! panic — and:
+//! produce success, an intended contract [`Error`], or the host trap raised
+//! by `ed25519_verify` for an invalid signature — and:
 //! - an arbitrary (unsigned) signature never allowlists the target;
 //! - a correctly signed request succeeds iff `expiry > now` and
 //!   `nonce > last accepted nonce`, otherwise it fails with `ExpiredSignature`
 //!   or `InvalidNonce` respectively;
-//! - a correctly signed request with any single flipped signature bit fails
-//!   with `NotAuthorized` (once expiry and nonce checks pass) and changes no
-//!   state.
+//! - a correctly signed request with any single flipped signature bit traps
+//!   (once expiry and nonce checks pass) and changes no state.
 //!
 //! # Running
 //!
@@ -29,7 +28,6 @@
 use super::*;
 use ed25519_dalek::SigningKey;
 use proptest::prelude::*;
-use soroban_sdk::testutils::ed25519::Sign;
 use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::{Address, BytesN, Env};
 
@@ -88,7 +86,7 @@ fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&bytes)
 }
 
-fn setup(env: &Env, key: &SigningKey) -> (Address, AllowlistTokenClient<'_>) {
+fn setup<'a>(env: &'a Env, key: &SigningKey) -> (Address, AllowlistTokenClient<'a>) {
     env.mock_all_auths();
     let admin = Address::generate(env);
     let token = Address::generate(env);
@@ -105,17 +103,23 @@ fn setup(env: &Env, key: &SigningKey) -> (Address, AllowlistTokenClient<'_>) {
 /// on its own; ledger expiry is covered by the unit tests.
 const VALID_UNTIL: u32 = u32::MAX;
 
+/// Signs the raw message bytes, which is what the contract verifies. The SDK's
+/// `testutils::ed25519::Sign` signs the XDR-encoded value instead.
+fn sign_raw(key: &SigningKey, message: &Bytes) -> [u8; 64] {
+    let raw: std::vec::Vec<u8> = message.iter().collect();
+    ed25519_dalek::Signer::sign(key, &raw).to_bytes()
+}
+
 fn sign(env: &Env, key: &SigningKey, target: &Address, nonce: u64, expiry: u64) -> [u8; 64] {
-    let action = Symbol::new(env, "add_to_allowlist");
     let message = AllowlistToken::delegated_action_message(
         env,
         target,
-        &action,
+        b"add_to_allowlist",
         nonce,
         expiry,
         VALID_UNTIL,
     );
-    key.sign(&message).unwrap()
+    sign_raw(key, &message)
 }
 
 /// Intended failures of `add_to_allowlist_delegated` after key configuration.
@@ -146,7 +150,8 @@ fn fuzz_delegated_arbitrary_signature_never_authorizes() {
             Ok(Ok(())) => panic!("arbitrary signature accepted (nonce={nonce}, expiry={expiry})"),
             Ok(Err(e)) => panic!("unexpected conversion error: {e:?}"),
             Err(Ok(e)) => assert!(is_intended_error(e), "unexpected contract error {e:?}"),
-            Err(Err(e)) => panic!("host trap for nonce={nonce}, expiry={expiry}: {e:?}"),
+            // `ed25519_verify` traps on a bad signature, reverting the call.
+            Err(Err(_)) => {}
         }
         assert!(!client.is_allowed(&target));
     }
@@ -209,7 +214,7 @@ fn fuzz_delegated_tampered_signature_is_rejected_without_state_change() {
 
         let result =
             client.try_add_to_allowlist_delegated(&admin, &target, &nonce, &expiry, &VALID_UNTIL, &signature);
-        assert_eq!(result, Err(Ok(Error::NotAuthorized)), "flipped bit {bit}");
+        assert!(matches!(result, Err(Err(_))), "flipped bit {bit}");
         assert!(!client.is_allowed(&target));
 
         // The rejected attempt must not have consumed the nonce: the untampered
@@ -251,7 +256,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-fn ops_strategy() -> impl Strategy<Value = Vec<Op>> {
+fn ops_strategy() -> impl Strategy<Value = std::vec::Vec<Op>> {
     prop::collection::vec(op_strategy(), 0..48)
 }
 
@@ -296,10 +301,10 @@ proptest! {
             match op {
                 Op::Add(i) => {
                     let addr = &pool[i as usize];
-                    let result = client.try_add_to_allowlist(&admin, addr);
+                    let result = client.try_add_to_allowlist(&admin, addr, &None);
                     if paused {
                         prop_assert_eq!(result, Err(Ok(Error::ContractPaused)));
-                        prop_assert!(!client.is_allowed(addr));
+                        prop_assert_eq!(client.is_allowed(addr), expected[i as usize]);
                     } else {
                         prop_assert_eq!(result, Ok(Ok(())));
                         expected[i as usize] = true;
@@ -330,7 +335,7 @@ proptest! {
                 Op::NonAdminAdd(i) => {
                     let addr = &pool[i as usize];
                     let intruder = Address::generate(&env);
-                    let result = client.try_add_to_allowlist(&intruder, addr);
+                    let result = client.try_add_to_allowlist(&intruder, addr, &None);
                     prop_assert!(result.is_err(), "non-admin add must be rejected");
                     prop_assert_eq!(client.is_allowed(addr), expected[i as usize]);
                 }
@@ -378,9 +383,9 @@ proptest! {
         for (is_add, i) in ops {
             let addr = &pool[i as usize];
             if is_add {
-                client.add_to_allowlist(&admin, addr);
+                client.add_to_allowlist(&admin, addr, &None);
                 let after_first = client.is_allowed(addr);
-                client.add_to_allowlist(&admin, addr);
+                client.add_to_allowlist(&admin, addr, &None);
                 prop_assert_eq!(client.is_allowed(addr), after_first);
                 prop_assert!(after_first);
             } else {

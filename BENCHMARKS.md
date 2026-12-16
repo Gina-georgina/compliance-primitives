@@ -613,17 +613,18 @@ To estimate fees, see [Fee Impact on Stellar](#fee-impact-on-stellar), or run
 <!-- cost-table:start -->
 | Contract | Entry point | CPU instructions | Memory (bytes) | Read (bytes) | Write (bytes) |
 |---|---|---:|---:|---:|---:|
-| `allowlist-token` | `transfer` | not measured | not measured | — | — |
-| `allowlist-token` | `add_to_allowlist` | not measured | not measured | — | — |
-| `allowlist-token` | `add_to_allowlist_delegated` | not measured | not measured | — | — |
-| `denylist-gate` | `check` | not measured | not measured | — | — |
+| `allowlist-token` | `transfer` | 357,263 | 129,112 | — | — |
+| `allowlist-token` | `add_to_allowlist` | 166,088 | 59,703 | — | — |
+| `allowlist-token` | `add_to_allowlist_delegated` | 650,784 | 72,784 | — | — |
+| `denylist-gate` | `check` | 59,510 | 27,278 | — | — |
 | `denylist-gate` | `add_to_denylist_without_audit_log` | not measured | not measured | — | — |
 | `denylist-gate` | `add_to_denylist_with_audit_log` | not measured | not measured | — | — |
-| `jurisdiction-flag` | `is_permitted_jurisdiction` | not measured | not measured | — | — |
+| `jurisdiction-flag` | `is_permitted_jurisdiction` | 97,748 | 37,138 | — | — |
 | `policy-engine` | `evaluate` | not measured | not measured | — | — |
 | `compliance-aggregator` | `check_address` | 1,500,000 | 400,000 | — | — |
+| `compliance-aggregator` | `check_address_ordered` | 1,500,000 | 400,000 | — | — |
 | `multisig-admin` | `__check_auth` | 250,000 | 40,000 | — | — |
-| `audit-log` | `record` | not measured | not measured | — | — |
-| `circuit-breaker` | `is_frozen` | not measured | not measured | — | — |
+| `audit-log` | `record` | 414,336 | 143,012 | — | — |
+| `circuit-breaker` | `is_frozen` | 34,785 | 12,808 | — | — |
 <!-- cost-table:end -->
 

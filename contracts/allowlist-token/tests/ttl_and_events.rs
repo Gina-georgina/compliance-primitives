@@ -42,6 +42,8 @@ fn events_name_the_acting_admin_or_officer() {
             env.events().all().filter_by_contract(&id),
             [AllowRemove { address: address.clone(), by: by.clone() }.to_xdr(&env, &id)]
         );
+        // Absent addresses are skipped, so add it back first.
+        client.add_to_allowlist(&admin, &address, &None);
         client.remove_multiple_from_allowlist(&by, &vec![&env, address.clone()]);
         assert_eq!(
             env.events().all().filter_by_contract(&id),

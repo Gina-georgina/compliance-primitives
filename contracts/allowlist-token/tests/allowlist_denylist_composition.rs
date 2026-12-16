@@ -25,7 +25,9 @@ fn setup_composition(
     // 2. Deploy & initialize ExampleToken (underlying token pointing to DenylistGate)
     let example_token_id = env.register(ExampleToken, ());
     let example_token_client = ExampleTokenClient::new(env, &example_token_id);
-    example_token_client.initialize(&gate_id);
+    let breaker_id = env.register(circuit_breaker::CircuitBreaker, ());
+    circuit_breaker::CircuitBreakerClient::new(env, &breaker_id).initialize(&gate_admin);
+    example_token_client.initialize(&gate_id, &breaker_id);
 
     // 3. Deploy & initialize AllowlistToken (wrapping ExampleToken)
     let allowlist_admin = Address::generate(env);

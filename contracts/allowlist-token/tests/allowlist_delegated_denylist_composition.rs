@@ -6,7 +6,6 @@ use allowlist_token::{AllowlistToken, AllowlistTokenClient};
 use denylist_gate::{DenylistGate, DenylistGateClient};
 use denylist_gate_consumer::{ExampleToken, ExampleTokenClient};
 use ed25519_dalek::SigningKey;
-use soroban_sdk::testutils::ed25519::Sign;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{Address, Bytes, BytesN, Env};
 
@@ -28,7 +27,9 @@ fn setup_composition(env: &Env) -> Composition<'_> {
 
     let example_token_id = env.register(ExampleToken, ());
     let example_token = ExampleTokenClient::new(env, &example_token_id);
-    example_token.initialize(&gate_id);
+    let breaker_id = env.register(circuit_breaker::CircuitBreaker, ());
+    circuit_breaker::CircuitBreakerClient::new(env, &breaker_id).initialize(&gate_admin);
+    example_token.initialize(&gate_id, &breaker_id);
 
     let allowlist_admin = Address::generate(env);
     let allowlist_token_id = env.register(AllowlistToken, ());
@@ -55,6 +56,13 @@ fn setup_composition(env: &Env) -> Composition<'_> {
 
 /// Signs
 /// `allowlist-delegated-v2:<target>:add_to_allowlist:<nonce>:<expiry>:<valid_until_ledger>`.
+/// Signs the raw message bytes, which is what the contract verifies. The SDK's
+/// `testutils::ed25519::Sign` signs the XDR-encoded value instead.
+fn sign_raw(key: &SigningKey, message: &Bytes) -> [u8; 64] {
+    let raw: std::vec::Vec<u8> = message.iter().collect();
+    ed25519_dalek::Signer::sign(key, &raw).to_bytes()
+}
+
 fn sign_add(
     env: &Env,
     key: &SigningKey,
@@ -75,7 +83,7 @@ fn sign_add(
     message.append(&Bytes::from_slice(env, expiry.to_string().as_bytes()));
     message.push_back(b':');
     message.append(&Bytes::from_slice(env, valid_until_ledger.to_string().as_bytes()));
-    BytesN::from_array(env, &key.sign(&message).unwrap())
+    BytesN::from_array(env, &sign_raw(key, &message))
 }
 
 /// Onboards `address` through the delegated path with the given `nonce`.
