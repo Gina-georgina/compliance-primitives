@@ -504,6 +504,19 @@ cargo test -p policy-engine bench -- --nocapture
 | `Any` / worst case — all checks fail | 3 | `false` |
 | Single-check baseline | 1 | `true` |
 
+### Named policy at `max_checks`
+
+`bench_evaluate_policy_max_checks` fills a named policy to `MAX_CHECKS` (16)
+passing denylist checks and calls `evaluate_policy`, so all 16 checks run for
+both `from` and `to` (32 cross-contract calls). This is the worst case for a
+named policy at its default limit. The CPU and memory figures print with
+`--nocapture`, and the baseline is tracked under
+`[policy-engine.evaluate_policy_max_checks]` in `budget-baselines.toml`.
+
+```sh
+cargo test -p policy-engine bench_evaluate_policy_max_checks -- --nocapture
+```
+
 **Key finding**: in the worst case (`All` with all checks passing, or `Any`
 with all checks failing), every cross-contract call is made — resource cost
 scales linearly with the number of registered checks.  In the best case the

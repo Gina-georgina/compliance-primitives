@@ -401,6 +401,16 @@ pub enum Error {
     /// Returned when a configured check contract reports an
     /// `interface_version()` that does not match [`CHECK_INTERFACE_VERSION`].
     IncompatibleCheckInterface = 10,
+    /// Returned by `create_policy` when a policy with the same name exists.
+    PolicyAlreadyExists = 11,
+    /// Returned when the requested named policy does not exist.
+    PolicyNotFound = 12,
+    /// Returned by `set_max_checks` when the value exceeds
+    /// [`MAX_CHECKS_HARD_LIMIT`].
+    MaxChecksTooHigh = 13,
+    /// Returned by `create_policy` when the engine already holds
+    /// [`MAX_POLICIES`] named policies.
+    TooManyPolicies = 14,
 }
 
 /// Default maximum number of checks that can be registered in a single
@@ -412,6 +422,12 @@ pub const MAX_CHECKS: u32 = 16;
 /// Hard upper bound on the configurable per-policy `max_checks`. An admin may
 /// lower a policy's limit below this but never raise it above.
 pub const MAX_CHECKS_HARD_LIMIT: u32 = 32;
+
+/// Maximum number of named policies (including the default policy) a single
+/// engine may hold. All policies live in one instance-storage map, so an
+/// unbounded count would grow instance storage, and the cost of every call
+/// that loads it, without limit.
+pub const MAX_POLICIES: u32 = 32;
 
 /// Extend the contract's instance storage when its remaining TTL drops below
 /// this many ledgers (~7 days at ~5s/ledger).
@@ -614,6 +630,9 @@ impl PolicyEngine {
             .ok_or(Error::NotInitialized)?;
         if policies.contains_key(name.clone()) {
             return Err(Error::PolicyAlreadyExists);
+        }
+        if policies.len() >= MAX_POLICIES {
+            return Err(Error::TooManyPolicies);
         }
         let empty: Vec<CheckKind> = Vec::new(&env);
         policies.set(
@@ -999,6 +1018,33 @@ impl PolicyEngine {
         Ok(result)
     }
 
+    /// Evaluate the named policy `name` for `(from, to)`.
+    ///
+    /// Same semantics as `evaluate`, but against a specific named policy
+    /// rather than the default one.
+    pub fn evaluate_policy(
+        env: Env,
+        name: Symbol,
+        from: Address,
+        to: Address,
+    ) -> Result<bool, Error> {
+        let policy = Self::load_policy(&env, &name)?;
+        let (passed, _, _) = Self::evaluate_inner(&env, &name, &policy, &from, &to)?;
+        Ok(passed)
+    }
+
+    /// Like `evaluate_verbose`, but against the named policy `name`.
+    pub fn evaluate_policy_verbose(
+        env: Env,
+        name: Symbol,
+        from: Address,
+        to: Address,
+    ) -> Result<(bool, Option<CheckFailure>), Error> {
+        let policy = Self::load_policy(&env, &name)?;
+        let (passed, failure, _) = Self::evaluate_inner(&env, &name, &policy, &from, &to)?;
+        Ok((passed, failure))
+    }
+
     /// Preview the policy decision for `(from, to)` without recording it.
     ///
     /// Read-only: emits no `PolicyResult` event and writes nothing to this
@@ -1339,4 +1385,7 @@ mod fuzz;
 
 #[cfg(test)]
 mod bench;
+
+#[cfg(test)]
+mod verdict_proptest;
 

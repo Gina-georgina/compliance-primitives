@@ -438,3 +438,46 @@ fn bench_verbose_any_reports_all_failed_sentinel() {
         failure.kind
     );
 }
+
+/// **Named policy at `max_checks`**: a named policy filled to `MAX_CHECKS`
+/// denylist checks that all pass, so `evaluate_policy` runs every
+/// cross-contract call for both parties. This is the worst case for a named
+/// policy at its default limit.
+#[test]
+fn bench_evaluate_policy_max_checks() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+
+    let admin = Address::generate(&env);
+    let id = env.register(PolicyEngine, ());
+    let client = PolicyEngineClient::new(&env, &id);
+    client.initialize(&admin, &CombineOp::All, &None);
+    let name = Symbol::new(&env, "bench_max");
+    client.create_policy(&admin, &name, &CombineOp::All);
+
+    for _ in 0..MAX_CHECKS {
+        let deny = make_denylist(&env, None);
+        client.add_check_to_policy(
+            &admin,
+            &name,
+            &CheckKind::Denylist(DenylistCheck { contract: deny }),
+        );
+    }
+    assert_eq!(client.get_policy(&name).checks.len(), MAX_CHECKS);
+
+    env.cost_estimate().budget().reset_default();
+    let result = client.evaluate_policy(&name, &from, &to);
+    let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    let mem = env.cost_estimate().budget().memory_bytes_cost();
+    assert!(result, "expected true: all checks pass");
+
+    std::println!(
+        "[bench_evaluate_policy_max_checks] checks={}  cpu={}  mem={}",
+        MAX_CHECKS,
+        cpu,
+        mem
+    );
+}

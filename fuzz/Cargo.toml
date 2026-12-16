@@ -13,6 +13,7 @@ soroban-sdk = { version = "27.0.0", features = ["testutils"] }
 denylist-gate = { path = "../contracts/denylist-gate" }
 jurisdiction-flag = { path = "../contracts/jurisdiction-flag" }
 circuit-breaker = { path = "../contracts/circuit-breaker" }
+policy-engine = { path = "../contracts/policy-engine" }
 
 # Standalone workspace: cargo-fuzz needs nightly and must not join the
 # root workspace's resolver or lockfile.
@@ -43,6 +44,13 @@ bench = false
 [[bin]]
 name = "jurisdiction_validate_code"
 path = "fuzz_targets/jurisdiction_validate_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_engine_named_policy_sequences"
+path = "fuzz_targets/policy_engine_named_policy_sequences.rs"
 test = false
 doc = false
 bench = false

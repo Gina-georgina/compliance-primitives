@@ -1132,3 +1132,29 @@ fn test_evaluate_verbose_any_pass_returns_none_failure() {
 
     let deny_id = setup_denylist(&env);
     let juri_id = setup_j
+#[test]
+fn create_policy_rejects_beyond_max_policies() {
+    extern crate std;
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let id = env.register(PolicyEngine, ());
+    let client = PolicyEngineClient::new(&env, &id);
+    client.initialize(&admin, &CombineOp::All, &None);
+
+    // `initialize` already created the default policy.
+    for i in 1..MAX_POLICIES {
+        let name = Symbol::new(&env, &std::format!("p{i}"));
+        client.create_policy(&admin, &name, &CombineOp::All);
+    }
+
+    let overflow = Symbol::new(&env, "overflow");
+    assert_eq!(
+        client.try_create_policy(&admin, &overflow, &CombineOp::All),
+        Err(Ok(Error::TooManyPolicies))
+    );
+
+    // Removing one frees a slot again.
+    client.remove_policy(&admin, &Symbol::new(&env, "p1"));
+    client.create_policy(&admin, &overflow, &CombineOp::All);
+}
