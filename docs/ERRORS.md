@@ -52,6 +52,9 @@ Source: `contracts/audit-log/src/lib.rs`
 | 5 | `ContractPaused` | `record` was called while the contract is paused. |
 | 6 | `DetailTooLong` | `detail` string passed to `record` exceeds [`MAX_DETAIL_LEN`] bytes. |
 | 7 | `NotWriter` | The caller is not an authorized writer in the allowlist. |
+| 8 | `TooManyWriters` | `add_writer` would exceed [`MAX_WRITERS`] authorized writers. |
+| 9 | `UpgradeNotReady` | No upgrade is pending, or its timelock has not elapsed. |
+| 10 | `UpgradeDelayTooShort` | `propose_upgrade` was called with a delay below [`MIN_UPGRADE_DELAY_LEDGERS`]. |
 
 ### circuit-breaker
 

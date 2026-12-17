@@ -2,21 +2,25 @@
 
 ## Overview
 
-The `audit-log` contract implements Soroban's native contract upgrade mechanism via the `upgrade()` function. This lets the admin deploy bug fixes and improvements without losing recorded entries or changing the contract address that other primitives point at via `set_audit_log`.
+The `audit-log` contract implements Soroban's native contract upgrade mechanism behind a propose/commit/cancel timelock. This lets the admin deploy bug fixes and improvements without losing recorded entries or changing the contract address that other primitives point at via `set_audit_log`.
 
 ## How It Works
 
-### The Upgrade Function
+### The Upgrade Functions
 
 ```rust
-pub fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error>
+pub fn propose_upgrade(env: Env, admin: Address, new_wasm: BytesN<32>, delay_ledgers: u32) -> Result<(), Error>
+pub fn commit_upgrade(env: Env, admin: Address) -> Result<(), Error>
+pub fn cancel_upgrade(env: Env, admin: Address) -> Result<(), Error>
+pub fn get_pending_upgrade(env: Env) -> Option<UpgradeState>
 ```
 
-The upgrade function:
-1. Requires admin authentication and checks the caller matches the stored admin (`require_admin`)
-2. Emits an `UpgradePerformed` event (`admin`, `new_wasm_hash`) for auditability
-3. Calls `env.deployer().update_current_contract_wasm(new_wasm_hash)` to swap the running code
-4. Does **not** modify any storage — the admin key, the entry counter, and every recorded entry remain intact
+The flow:
+1. Every mutating step requires admin authentication and checks the caller matches the stored admin (`require_admin`)
+2. `propose_upgrade` stores the WASM hash and activation ledger, and emits `UpgradeProposed`. `delay_ledgers` must be at least `MIN_UPGRADE_DELAY_LEDGERS` (17 280, about one day)
+3. `commit_upgrade` swaps the running code once the activation ledger is reached, clears the proposal and emits `UpgradeCommitted`. Before then it returns `UpgradeNotReady`
+4. `cancel_upgrade` withdraws the proposal and emits `UpgradeCancelled`
+5. The admin key, the entry counter, and every recorded entry remain intact
 
 ### Storage Compatibility
 
@@ -42,7 +46,7 @@ Only the **admin address** specified during `initialize()` can trigger an upgrad
 
 ### Pause Does Not Block Upgrades
 
-`upgrade()` is not gated on the pause flag. A paused log can still be upgraded, which is intentional: a pause is often the response to a bug, and the fix for that bug must be deployable while the log is paused.
+The upgrade functions are not gated on the pause flag. A paused log can still be upgraded, which is intentional: a pause is often the response to a bug, and the fix for that bug must be deployable while the log is paused.
 
 ### Storage Guarantees
 
@@ -52,7 +56,7 @@ Only the **admin address** specified during `initialize()` can trigger an upgrad
 
 ### Auditability
 
-Every upgrade emits an `UpgradePerformed` event with the admin's address and the new WASM hash. Auditors and on-chain observers can:
+Every step emits an event with the admin's address, and proposals are visible on-chain for the whole timelock. Auditors and on-chain observers can:
 - Track all upgrades that have occurred
 - Verify that only the authorized admin triggered each upgrade
 - Correlate upgrades with any subsequent behavior changes
@@ -61,7 +65,7 @@ Every upgrade emits an `UpgradePerformed` event with the admin's address and the
 
 Soroban does **not** have automatic rollback. If a new contract version has a critical bug:
 1. The admin must prepare a fixed version
-2. The admin calls `upgrade()` again with the fixed wasm
+2. The admin proposes the fixed wasm, waits out the timelock, and commits it
 3. The old (buggy) version is abandoned — only the latest deployed code runs
 
 This is why testing the upgrade path thoroughly before mainnet deployment is critical.
@@ -71,7 +75,7 @@ This is why testing the upgrade path thoroughly before mainnet deployment is cri
 ### If the Admin Key is Compromised
 
 An attacker with the admin's private key can:
-- Call `upgrade()` with malicious contract code, and rewrite or forge future entries
+- Propose malicious contract code and, after the timelock, commit it to rewrite or forge future entries
 - Pause the log, blocking `record()` calls from integrating primitives
 - Ship a malicious version that rewrites or hides entries in persistent storage
 
@@ -89,9 +93,9 @@ If the new contract version has a bug:
 
 1. Build the new release WASM (`stellar contract build` / `make build`).
 2. Upload it: `stellar contract upload --wasm audit_log.wasm` — this prints the new WASM hash.
-3. Invoke `upgrade --admin <ADMIN> --new_wasm_hash <HASH>` on the deployed audit log, signed by the admin (or the `multisig-admin` quorum if the admin is a multisig).
-4. Confirm the `UpgradePerformed` event was emitted, then call `entry_count()` and `get_entry(0)` to verify state is intact.
-5. If the new version requires a storage migration, run the migration entrypoint as a separate, explicit admin call **after** `upgrade()` completes. Never run migrations implicitly inside `upgrade()`.
+3. Invoke `propose_upgrade --admin <ADMIN> --new_wasm <HASH> --delay_ledgers 17280` on the deployed audit log, signed by the admin (or the `multisig-admin` quorum if the admin is a multisig).
+4. After the activation ledger, invoke `commit_upgrade --admin <ADMIN>`. Confirm the `UpgradeCommitted` event was emitted, then call `entry_count()` and `get_entry(0)` to verify state is intact.
+5. If the new version requires a storage migration, run the migration entrypoint as a separate, explicit admin call **after** `commit_upgrade()` completes. Never run migrations implicitly inside `commit_upgrade()`.
 
 ## Testing the Upgrade Path
 
@@ -99,7 +103,7 @@ If the new contract version has a bug:
 
 1. Initialize the contract
 2. Record one or more entries (e.g., a `deny_add` event for Alice)
-3. Call `upgrade()` with the new wasm hash
+3. Call `propose_upgrade()` with the new wasm hash, advance past the timelock, and call `commit_upgrade()`
 4. Read back `entry_count()` and `get_entry(index)` — they should match the pre-upgrade values
 5. Call `record()` and confirm the new entry lands at the next index
 6. Verify the new version handles storage the same way
@@ -107,7 +111,7 @@ If the new contract version has a bug:
 ### Test Scenario: Non-Admin Cannot Upgrade
 
 1. Initialize the contract
-2. Have a non-admin call `upgrade()` — should return `Error::NotAuthorized`
+2. Have a non-admin call `propose_upgrade()`, `commit_upgrade()` and `cancel_upgrade()` — each should return `Error::NotAuthorized`
 3. Verify the contract was not actually upgraded (the admin-only `pause` / `unpause` still behave as before)
 
 ## Comparison to Other Chains
@@ -120,7 +124,7 @@ If the new contract version has a bug:
 
 1. **Storage migration helper**: Add a dedicated `migrate_storage()` function if the entry layout ever needs to change
 2. **Version tracking**: Store the contract version in storage to help with future migrations
-3. **Staged upgrades**: A multi-sig admin could gate upgrades behind governance votes before calling `upgrade()`
+3. **Staged upgrades**: A multi-sig admin could gate upgrades behind governance votes before calling `propose_upgrade()`
 
 ## References
 

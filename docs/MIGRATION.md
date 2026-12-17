@@ -37,6 +37,7 @@ Both are covered in this guide with concrete worked examples.
 - [Step 5: Rollback plan](#step-5-rollback-plan)
 - [Consolidating hand-wired composition into `policy-engine`](#consolidating-hand-wired-composition-into-policy-engine)
 - [Worked example: `mapping(address => bool) allowed` → `allowlist-token`](#worked-example-mappingaddress--bool-allowed--allowlist-token)
+- [Upgrading `audit-log` to the timelocked flow](#upgrading-audit-log-to-the-timelocked-flow)
 - [Testing your migration](#testing-your-migration)
 
 ---
@@ -879,6 +880,30 @@ if !result.allowed {
    `result.allowed`, and log `result.code` for rejection diagnostics.
 5. Re-run `cargo test --workspace` — the trait's tests cover both the
    result shape and the version check.
+
+---
+
+## Upgrading `audit-log` to the timelocked flow
+
+`audit-log` no longer has a single-step `upgrade(admin, new_wasm_hash)`.
+Replace it with:
+
+1. `propose_upgrade(admin, new_wasm, delay_ledgers)`, where `delay_ledgers` is
+   at least `MIN_UPGRADE_DELAY_LEDGERS` (17 280, about one day).
+2. `commit_upgrade(admin)` once the activation ledger reported by
+   `get_pending_upgrade()` is reached, or `cancel_upgrade(admin)` to withdraw.
+
+Indexers should watch `UpgradeProposed`, `UpgradeCommitted` and
+`UpgradeCancelled` instead of `UpgradePerformed`.
+
+For a log that is already deployed:
+
+- The move to this version still uses the old `upgrade` call; the timelock
+  applies to every upgrade after it. Stored entries need no migration.
+- Existing writers keep their access, but call `add_writer` again for each one
+  so that `list_writers` returns it and it counts towards the 50-writer cap.
+- Entries recorded earlier have no stored timestamp, so
+  `list_entries_in_range` does not return them. Read them with `list_entries`.
 
 ---
 

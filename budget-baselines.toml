@@ -66,8 +66,8 @@ memory = 40000
 # (`test_budget_regression_audit_log_record`). CI fails if either value
 # regresses by more than 10%.
 [audit-log.record]
-cpu = 414336
-memory = 143012
+cpu = 475867
+memory = 161406
 
 # circuit-breaker's hottest entrypoint: `is_frozen`, read on every check by
 # consumers such as `compliance-aggregator`. Measured by

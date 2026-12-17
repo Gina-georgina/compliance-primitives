@@ -48,7 +48,7 @@ that expose `cancel_admin_proposal` emit `AdminProposalCancelled` with the
 current admin as its topic. `accept_admin` emits the existing
 `AdminTransferred` event.
 
-`allowlist-token` and `denylist-gate` emit the following typed upgrade events:
+`allowlist-token`, `audit-log` and `denylist-gate` emit the following typed upgrade events:
 
 ```
 UpgradeProposed  topics: ["upgrade_proposed", admin]

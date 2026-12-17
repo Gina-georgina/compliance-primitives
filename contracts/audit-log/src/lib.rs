@@ -117,14 +117,12 @@
 //!
 //! ## Upgradeability
 //!
-//! `upgrade(admin, new_wasm_hash)` lets the configured admin move the
-//! contract's code to a new WASM hash via
-//! `env.deployer().update_current_contract_wasm`, following the same
-//! admin-gated pattern used by `compliance-aggregator` and `jurisdiction-flag`.
-//! Only the stored admin may call it; any other caller is rejected with
-//! `Error::NotAuthorized`, and calling it before `initialize` returns
-//! `Error::NotInitialized`. An `UpgradePerformed` event is emitted so the
-//! upgrade is visible to indexers.
+//! Upgrades are timelocked, using the same flow as `allowlist-token` and
+//! `denylist-gate`: `propose_upgrade(admin, new_wasm, delay_ledgers)` records
+//! the new WASM hash, and `commit_upgrade(admin)` installs it once at least
+//! [`MIN_UPGRADE_DELAY_LEDGERS`] ledgers have passed. `cancel_upgrade(admin)`
+//! withdraws a pending proposal and `get_pending_upgrade()` exposes it. Only
+//! the stored admin may propose, commit or cancel, and each step emits an event.
 //!
 //! The WASM swap does not touch storage: the admin key and the entry counter
 //! live in instance storage, and every `Entry(index)` lives in persistent
@@ -153,6 +151,13 @@ pub const MAX_PAGE_SIZE: u32 = 100;
 /// from hitting Soroban's per-entry size cap mid-integration. Callers should
 /// check against this constant before constructing a `record` call.
 pub const MAX_DETAIL_LEN: u32 = 256;
+
+/// Maximum number of authorized writers. Writers live in instance storage,
+/// which is loaded on every invocation, so the set must stay small.
+pub const MAX_WRITERS: u32 = 50;
+
+/// Minimum upgrade review window, approximately one day at five seconds per ledger.
+pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 
 /// Extend a persistent log entry when its remaining TTL drops below this many
 /// ledgers (~7 days at ~5s/ledger).
@@ -188,6 +193,16 @@ pub struct LogEntry {
     pub hash: BytesN<32>,
 }
 
+/// Delayed upgrade proposal state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeState {
+    /// Hash of the uploaded WASM to install.
+    pub new_wasm: BytesN<32>,
+    /// First ledger sequence at which the upgrade can be committed.
+    pub activated_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -209,6 +224,13 @@ enum DataKey {
     ActionCount(Symbol),
     /// Index mapping for an action: (action, action_seq) -> entry index.
     ActionEntry(Symbol, u64),
+    /// Enumerable list of authorized writers, capped at [`MAX_WRITERS`].
+    WriterList,
+    /// Ledger close timestamp of an entry. Stored beside `Entry` rather than
+    /// in [`LogEntry`] so entries recorded by older versions still decode.
+    EntryTimestamp(u64),
+    /// Pending timelocked upgrade.
+    PendingUpgrade,
 }
 
 // ---------------------------------------------------------------------------
@@ -227,13 +249,28 @@ pub struct ComplianceEvent {
     pub detail: String,
 }
 
-/// Emitted whenever the contract is upgraded to a new WASM implementation,
-/// for on-chain auditability of the upgrade path.
+/// Emitted when an upgrade is proposed.
 #[contractevent]
-pub struct UpgradePerformed {
+pub struct UpgradeProposed {
     #[topic]
     pub admin: Address,
-    pub new_wasm_hash: BytesN<32>,
+    pub new_wasm: BytesN<32>,
+    pub activated_at: u64,
+}
+
+/// Emitted when a pending upgrade is cancelled.
+#[contractevent]
+pub struct UpgradeCancelled {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Emitted when a pending upgrade is committed.
+#[contractevent]
+pub struct UpgradeCommitted {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm: BytesN<32>,
 }
 
 #[contractevent]
@@ -285,6 +322,12 @@ pub enum Error {
     DetailTooLong = 6,
     /// The caller is not an authorized writer in the allowlist.
     NotWriter = 7,
+    /// `add_writer` would exceed [`MAX_WRITERS`] authorized writers.
+    TooManyWriters = 8,
+    /// No upgrade is pending, or its timelock has not elapsed.
+    UpgradeNotReady = 9,
+    /// `propose_upgrade` was called with a delay below [`MIN_UPGRADE_DELAY_LEDGERS`].
+    UpgradeDelayTooShort = 10,
 }
 
 // ---------------------------------------------------------------------------
@@ -364,8 +407,21 @@ impl AuditLog {
     }
 
     /// Add an address to the writer allowlist. Admin-only.
+    ///
+    /// Fails with `TooManyWriters` once [`MAX_WRITERS`] writers are listed.
+    /// Re-adding a listed writer always succeeds. Writers authorized before
+    /// `list_writers` existed keep their access but are only listed (and
+    /// counted towards the cap) after being re-added.
     pub fn add_writer(env: Env, admin: Address, writer: Address) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
+        let mut writers = Self::list_writers(env.clone());
+        if !writers.contains(&writer) {
+            if writers.len() >= MAX_WRITERS {
+                return Err(Error::TooManyWriters);
+            }
+            writers.push_back(writer.clone());
+            env.storage().instance().set(&DataKey::WriterList, &writers);
+        }
         env.storage()
             .instance()
             .set(&DataKey::Writer(writer.clone()), &true);
@@ -379,8 +435,24 @@ impl AuditLog {
         env.storage()
             .instance()
             .remove(&DataKey::Writer(writer.clone()));
+        let mut writers = Self::list_writers(env.clone());
+        if let Some(index) = writers.first_index_of(&writer) {
+            writers.remove(index);
+            env.storage().instance().set(&DataKey::WriterList, &writers);
+        }
         WriterRemoved { admin, writer }.publish(&env);
         Ok(())
+    }
+
+    /// Return every listed writer, in the order added. Bounded by [`MAX_WRITERS`].
+    ///
+    /// Writers authorized by a version without this view are absent until
+    /// re-added with `add_writer`.
+    pub fn list_writers(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::WriterList)
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Check if an address is on the writer allowlist.
@@ -429,21 +501,71 @@ impl AuditLog {
         compliance_pausable::is_paused(&env)
     }
 
-    /// Upgrade the contract WASM. Admin-only.
+    /// Propose an upgrade to `new_wasm`, the hash of an already uploaded WASM.
+    /// Admin-only.
     ///
-    /// Swaps the code behind this contract ID to `new_wasm_hash` (which must
-    /// already be uploaded to the network). The admin key, the entry counter
-    /// and every recorded entry are preserved across the upgrade. See the
-    /// module-level "Upgradeability" section for the full procedure.
-    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+    /// The upgrade can be committed once `delay_ledgers` ledgers have passed;
+    /// the delay must be at least [`MIN_UPGRADE_DELAY_LEDGERS`]. A new proposal
+    /// replaces any pending one and restarts the timelock.
+    pub fn propose_upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm: BytesN<32>,
+        delay_ledgers: u32,
+    ) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
-        UpgradePerformed {
+        if delay_ledgers < MIN_UPGRADE_DELAY_LEDGERS {
+            return Err(Error::UpgradeDelayTooShort);
+        }
+        let state = UpgradeState {
+            new_wasm: new_wasm.clone(),
+            activated_at: u64::from(env.ledger().sequence())
+                .saturating_add(u64::from(delay_ledgers)),
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgrade, &state);
+        UpgradeProposed {
             admin,
-            new_wasm_hash: new_wasm_hash.clone(),
+            new_wasm,
+            activated_at: state.activated_at,
         }
         .publish(&env);
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
         Ok(())
+    }
+
+    /// Install the pending upgrade. Admin-only.
+    ///
+    /// Fails with `UpgradeNotReady` if no upgrade is pending or the timelock
+    /// has not elapsed. Recorded entries and configuration are preserved.
+    pub fn commit_upgrade(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        let state = Self::get_pending_upgrade(env.clone()).ok_or(Error::UpgradeNotReady)?;
+        if u64::from(env.ledger().sequence()) < state.activated_at {
+            return Err(Error::UpgradeNotReady);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.deployer()
+            .update_current_contract_wasm(state.new_wasm.clone());
+        UpgradeCommitted {
+            admin,
+            new_wasm: state.new_wasm,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending upgrade. Admin-only.
+    pub fn cancel_upgrade(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        UpgradeCancelled { admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Return the pending upgrade and its activation ledger, if any.
+    pub fn get_pending_upgrade(env: Env) -> Option<UpgradeState> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 
     /// Append a compliance event to the log.
@@ -525,6 +647,16 @@ impl AuditLog {
         env.storage()
             .persistent()
             .extend_ttl(&entry_key, ENTRY_TTL_THRESHOLD, ENTRY_TTL_EXTEND_TO);
+
+        let timestamp_key = DataKey::EntryTimestamp(index);
+        env.storage()
+            .persistent()
+            .set(&timestamp_key, &env.ledger().timestamp());
+        env.storage().persistent().extend_ttl(
+            &timestamp_key,
+            ENTRY_TTL_THRESHOLD,
+            ENTRY_TTL_EXTEND_TO,
+        );
 
         env.storage()
             .instance()
@@ -699,6 +831,66 @@ impl AuditLog {
         }
 
         Ok(entries)
+    }
+
+    /// Return the ledger close timestamp (Unix seconds) of the entry at
+    /// `index`, or `None` if the index is out of range or the entry predates
+    /// timestamp tracking.
+    pub fn get_entry_timestamp(env: Env, index: u64) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EntryTimestamp(index))
+    }
+
+    /// Return up to `limit` entries recorded between `from_ts` and `to_ts`
+    /// (Unix seconds, both inclusive), oldest first.
+    ///
+    /// `limit` must not exceed [`MAX_PAGE_SIZE`]. An inverted or non-matching
+    /// range yields an empty vector. Entries recorded before timestamp
+    /// tracking was added are never returned. When a range holds more than
+    /// `limit` entries, locate its first index with `get_entry_timestamp` and
+    /// page through `list_entries`.
+    pub fn list_entries_in_range(
+        env: Env,
+        from_ts: u64,
+        to_ts: u64,
+        limit: u32,
+    ) -> Result<Vec<LogEntry>, Error> {
+        if limit > MAX_PAGE_SIZE {
+            return Err(Error::PageTooLarge);
+        }
+        if limit == 0 || from_ts > to_ts {
+            return Ok(Vec::new(&env));
+        }
+
+        // Timestamps never decrease with the index, so both ends of the range
+        // can be found by binary search instead of scanning the log.
+        let count = Self::entry_count(env.clone());
+        let start = Self::partition_by_timestamp(&env, 0, count, |ts| ts < from_ts);
+        let page_end = start.saturating_add(u64::from(limit)).min(count);
+        let end = Self::partition_by_timestamp(&env, start, page_end, |ts| ts <= to_ts);
+
+        Self::list_entries(env, start, (end - start) as u32)
+    }
+
+    /// Return the first index in `[low, high)` whose timestamp fails `before`,
+    /// or `high` if none does. Entries without a timestamp are a prefix of the
+    /// log (recorded by older versions) and always count as before.
+    fn partition_by_timestamp(
+        env: &Env,
+        mut low: u64,
+        mut high: u64,
+        before: impl Fn(u64) -> bool,
+    ) -> u64 {
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if Self::get_entry_timestamp(env.clone(), mid).map_or(true, &before) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
     }
 
     /// Return a paginated list of entries associated with `actor` (as source or subject).

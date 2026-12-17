@@ -70,6 +70,9 @@ Instance TTL is **not** explicitly extended on writes; `Admin` and
 | `Admin`        | `Address`  | Instance   | Default instance TTL (not explicitly extended)       | Never                            |
 | `EntryCount`   | `u64`      | Instance   | Default instance TTL                                 | Never (monotonically increasing) |
 | `Entry(u64)`   | `LogEntry` | Persistent | Extended on `record`; threshold 120 960, target 1 555 200 | Never (immutable trail); may expire if not renewed |
+| `EntryTimestamp(u64)` | `u64` | Persistent | Same as `Entry(u64)` | Never; absent for entries recorded before it was added |
+| `WriterList` | `Vec<Address>` | Instance | Default instance TTL | Never; at most `MAX_WRITERS` (50) addresses |
+| `PendingUpgrade` | `UpgradeState` | Instance | Default instance TTL | `commit_upgrade` or `cancel_upgrade` |
 
 > **Operational note.** Once written, entries are never deleted by the
 > contract.  An entry that is not renewed before its TTL expires will be
