@@ -13,6 +13,7 @@ doctest = false
 
 [dependencies]
 compliance-ttl = { workspace = true }
+compliance-pausable = { workspace = true }
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]

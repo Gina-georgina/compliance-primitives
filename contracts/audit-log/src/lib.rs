@@ -133,6 +133,7 @@
 
 use soroban_sdk::{
     contractmeta,
+    xdr::ToXdr,
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype, Address,
     Bytes, BytesN, Env, String, Symbol, Vec,
 };
@@ -231,6 +232,8 @@ enum DataKey {
     EntryTimestamp(u64),
     /// Pending timelocked upgrade.
     PendingUpgrade,
+    /// Proposed admin awaiting `accept_admin`.
+    PendingAdmin,
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +354,10 @@ pub enum Error {
     UpgradeNotReady = 9,
     /// `propose_upgrade` was called with a delay below [`MIN_UPGRADE_DELAY_LEDGERS`].
     UpgradeDelayTooShort = 10,
+    /// No admin transfer is pending.
+    NoPendingAdmin = 11,
+    /// The caller is not the proposed admin.
+    PendingAdminMismatch = 12,
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +542,9 @@ impl AuditLog {
     }
 
     /// Deterministically compute the SHA-256 hash for a log entry from its components.
+    ///
+    /// The preimage byte layout, with a worked example, is specified in
+    /// `docs/audit-log-hash-chain.md`. Changing it breaks existing chains.
     pub fn compute_hash(
         env: Env,
         prev_hash: BytesN<32>,
@@ -548,7 +558,7 @@ impl AuditLog {
         data.extend_from_array(&prev_hash.to_array());
         data.append(&source.to_string().to_bytes());
         data.push_back(b':');
-        data.extend_from_array(&kind.to_val().get_payload().to_be_bytes());
+        data.append(&Self::kind_bytes(&env, &kind));
         data.push_back(b':');
         data.append(&subject.to_string().to_bytes());
         data.push_back(b':');
@@ -955,6 +965,16 @@ impl AuditLog {
         low
     }
 
+    /// Return the number of entries associated with `actor`, as source or
+    /// subject. An entry where `actor` is both counts once, so the result
+    /// matches the entries `list_entries_by_actor` pages through.
+    pub fn count_entries_by_actor(env: Env, actor: Address) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ActorCount(actor))
+            .unwrap_or(0)
+    }
+
     /// Return a paginated list of entries associated with `actor` (as source or subject).
     pub fn list_entries_by_actor(
         env: Env,
@@ -966,11 +986,7 @@ impl AuditLog {
             return Err(Error::PageTooLarge);
         }
 
-        let total: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::ActorCount(actor.clone()))
-            .unwrap_or(0);
+        let total = Self::count_entries_by_actor(env.clone(), actor.clone());
 
         let mut entries = Vec::new(&env);
         let mut index = start;
@@ -1081,6 +1097,21 @@ impl AuditLog {
         Ok(true)
     }
 
+    /// Encode `kind` for the hash preimage.
+    ///
+    /// Symbols of up to 9 characters are packed into the value itself, so the
+    /// payload is stable. The payload of a longer symbol is a host object
+    /// handle that differs between invocations, so its XDR is used instead.
+    fn kind_bytes(env: &Env, kind: &Symbol) -> Bytes {
+        const SYMBOL_SMALL_TAG: u64 = 14;
+        let payload = kind.to_val().get_payload();
+        if payload & 0xff == SYMBOL_SMALL_TAG {
+            Bytes::from_array(env, &payload.to_be_bytes())
+        } else {
+            kind.clone().to_xdr(env)
+        }
+    }
+
     /// Require `admin` to authorize the call and to match the stored admin.
     fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
         admin.require_auth();
@@ -1096,5 +1127,7 @@ impl AuditLog {
     }
 }
 
+#[cfg(test)]
+mod hash_chain_proptest;
 #[cfg(test)]
 mod test;

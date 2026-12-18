@@ -855,3 +855,80 @@ fn test_cancel_admin_proposal() {
     assert_eq!(client.try_accept_admin(&new_admin), Err(Ok(Error::NoPendingAdmin)));
     assert_eq!(client.get_admin(), admin);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #929: count_entries_by_actor
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_count_entries_by_actor() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let source = Address::generate(&env);
+    let subject = Address::generate(&env);
+    let kind = Symbol::new(&env, "deny_add");
+    let detail = soroban_sdk::String::from_str(&env, "");
+    client.add_writer(&admin, &source);
+    assert_eq!(client.count_entries_by_actor(&source), 0);
+
+    client.record(&source, &kind, &subject, &detail);
+    client.record(&source, &kind, &subject, &detail);
+    // Source and subject are the same actor: counted once.
+    client.record(&source, &kind, &source, &detail);
+
+    assert_eq!(client.count_entries_by_actor(&source), 3);
+    assert_eq!(client.count_entries_by_actor(&subject), 2);
+    assert_eq!(client.count_entries_by_actor(&admin), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #931: worked example from docs/audit-log-hash-chain.md. The expected
+// hashes were computed outside Soroban; keep them in sync with the doc.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_compute_hash_matches_documented_example() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+    let source = Address::from_str(
+        &env,
+        "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526",
+    );
+    let subject = Address::from_str(
+        &env,
+        "GABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEJXA",
+    );
+
+    let hash0 = client.compute_hash(
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &source,
+        &Symbol::new(&env, "deny_add"),
+        &subject,
+        &soroban_sdk::String::from_str(&env, "sanctions list match"),
+        &1000,
+    );
+    let expected0: [u8; 32] = [
+        0x4a, 0x68, 0xca, 0x6f, 0xa2, 0xfe, 0x54, 0x37,
+        0x20, 0xc9, 0xfb, 0x49, 0xe9, 0x5d, 0x44, 0x09,
+        0x35, 0xf4, 0xbc, 0x39, 0x16, 0xba, 0x3b, 0xf2,
+        0xb1, 0xec, 0xeb, 0x5a, 0x98, 0x8a, 0xfb, 0x40,
+    ];
+    assert_eq!(hash0.to_array(), expected0);
+
+    // A kind longer than 9 characters uses the XDR encoding.
+    let hash1 = client.compute_hash(
+        &hash0,
+        &source,
+        &Symbol::new(&env, "jurisdiction_set"),
+        &subject,
+        &soroban_sdk::String::from_str(&env, "US"),
+        &1001,
+    );
+    let expected1: [u8; 32] = [
+        0x97, 0x08, 0x79, 0xff, 0x02, 0xb2, 0x4b, 0x53,
+        0x5d, 0xf4, 0x9c, 0x82, 0x8c, 0x37, 0x4d, 0xe8,
+        0x39, 0x19, 0x26, 0x21, 0x6f, 0x0c, 0xad, 0xdc,
+        0x06, 0xdd, 0xae, 0x51, 0x62, 0x29, 0x4a, 0xd1,
+    ];
+    assert_eq!(hash1.to_array(), expected1);
+}
