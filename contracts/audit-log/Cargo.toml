@@ -17,6 +17,7 @@ soroban-sdk = { workspace = true }
 compliance-pausable = { workspace = true }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 
 [features]

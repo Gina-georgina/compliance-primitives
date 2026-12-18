@@ -726,3 +726,63 @@ fn test_add_guardian_enforces_max() {
     client.add_guardian(&admin, &extra);
     assert_eq!(client.list_guardians().len(), MAX_GUARDIANS);
 }
+
+// ---- #932 config pause ----
+
+#[test]
+fn test_pause_blocks_config_writes_until_unpaused() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let guardian = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    let other = Address::generate(&env);
+    client.add_guardian(&admin, &guardian);
+    client.propose_admin(&admin, &new_admin);
+    assert!(!client.is_paused());
+
+    client.pause(&admin);
+    assert!(client.is_paused());
+    let paused = Err(Ok(Error::ContractPaused));
+    assert_eq!(client.try_add_guardian(&admin, &other), paused);
+    assert_eq!(client.try_remove_guardian(&admin, &guardian), paused);
+    assert_eq!(client.try_propose_admin(&admin, &other), paused);
+    assert_eq!(client.try_accept_admin(&new_admin), paused);
+    assert_eq!(client.try_cancel_admin_proposal(&admin), paused);
+    assert!(client.is_guardian(&guardian));
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+    client.unpause(&admin);
+    assert!(!client.is_paused());
+    client.remove_guardian(&admin, &guardian);
+    client.accept_admin(&new_admin);
+    assert_eq!(client.get_admin(), new_admin);
+}
+
+#[test]
+fn test_pause_does_not_affect_freezing() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let guardian = Address::generate(&env);
+    client.add_guardian(&admin, &guardian);
+
+    client.pause(&admin);
+    assert!(!client.is_frozen());
+    client.freeze(&guardian, &None);
+    assert!(client.is_frozen());
+    client.unfreeze(&admin);
+    assert!(!client.is_frozen());
+    assert!(client.is_paused());
+}
+
+#[test]
+fn test_pause_and_unpause_are_admin_only() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let guardian = Address::generate(&env);
+    client.add_guardian(&admin, &guardian);
+
+    assert_eq!(client.try_pause(&guardian), Err(Ok(Error::NotAuthorized)));
+    client.pause(&admin);
+    assert_eq!(client.try_unpause(&guardian), Err(Ok(Error::NotAuthorized)));
+    assert!(client.is_paused());
+}

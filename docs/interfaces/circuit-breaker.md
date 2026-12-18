@@ -10,6 +10,8 @@ An emergency control that lets an authorized operator stop and resume protected 
 | `is_frozen()` | Read the current breaker state. |
 | `freeze_history(limit)` | Return up to `limit` of the newest freeze records, ordered oldest to newest. |
 | `add_guardian(admin, guardian)` / `remove_guardian(admin, guardian)` | Manage freeze-only guardians. |
+| `pause(admin)` / `unpause(admin)` | Admin-only. Block or resume guardian changes and admin transfer calls; freezing is unaffected. |
+| `is_paused()` | Read whether config writes are paused. |
 | `upgrade(admin, new_wasm_hash)` | Admin-only. Move the contract code to a new WASM hash; storage is preserved. |
 
 Each history record contains `{ by, at, until, reason }`. `at` and `until` are
