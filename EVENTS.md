@@ -509,6 +509,17 @@ data   : { new_wasm: BytesN<32> }
 
 ---
 
+#### `Paused` / `Unpaused`
+
+Emitted by `pause()` and `unpause()`, which block and resume config writes
+(guardian changes and admin transfer calls). They do not change the freeze state.
+
+| Field | Type | Location |
+|-------|------|----------|
+| `admin` | `Address` | topic |
+
+---
+
 ### `compliance-aggregator`
 
 #### `AdminSet`

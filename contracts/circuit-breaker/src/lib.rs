@@ -22,6 +22,8 @@
 //!   and the proposed address calls `accept_admin`. The current admin keeps
 //!   control until the transfer is accepted, which avoids a mistyped address
 //!   locking the contract.
+//! - **Config pause**: the admin can `pause` guardian and admin-transfer calls
+//!   during incident triage. This never affects freezing or `is_frozen()`.
 //! - **Consumer contracts** (token and transfer contracts, policy evaluators)
 //!   call `is_frozen()` before running their own checks. The call is
 //!   permissionless and requires no auth.
@@ -261,6 +263,20 @@ pub struct UpgradeCommitted {
     pub new_wasm: BytesN<32>,
 }
 
+/// Emitted when config writes are paused via `pause`.
+#[contractevent]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Emitted when config writes are resumed via `unpause`.
+#[contractevent]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -490,10 +506,38 @@ impl CircuitBreaker {
         env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)
     }
 
+    /// Pause config writes: guardian changes and the admin transfer flow
+    /// (`propose_admin`, `accept_admin`, `cancel_admin_proposal`). Admin-only.
+    ///
+    /// Freezing, unfreezing, `is_frozen` and `upgrade` keep working, so the
+    /// breaker stays usable during an incident.
+    pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        compliance_pausable::pause(&env);
+        Self::extend_instance_ttl(&env);
+        Paused { admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Resume config writes after a `pause`. Admin-only.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        compliance_pausable::unpause(&env);
+        Self::extend_instance_ttl(&env);
+        Unpaused { admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Returns `true` while config writes are paused. Unrelated to `is_frozen`.
+    pub fn is_paused(env: Env) -> bool {
+        compliance_pausable::is_paused(&env)
+    }
+
     /// Add `guardian` to the freeze-only set. Admin-only. Adding an existing
     /// guardian is a no-op. Fails with `Error::TooManyGuardians` once
     /// [`MAX_GUARDIANS`] guardians are configured.
     pub fn add_guardian(env: Env, admin: Address, guardian: Address) -> Result<(), Error> {
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         Self::require_admin(&env, &admin)?;
         let mut guardians = Self::guardians(&env);
         if !Self::contains(&guardians, &guardian) {
@@ -514,6 +558,7 @@ impl CircuitBreaker {
     /// Remove `guardian` from the freeze-only set. Admin-only. Removing a
     /// non-guardian is a no-op.
     pub fn remove_guardian(env: Env, admin: Address, guardian: Address) -> Result<(), Error> {
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         Self::require_admin(&env, &admin)?;
         let guardians = Self::guardians(&env);
         if Self::contains(&guardians, &guardian) {
@@ -562,6 +607,7 @@ impl CircuitBreaker {
     /// until the proposed admin calls `accept_admin`; this avoids a
     /// single-typo lockout from a direct admin overwrite.
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         Self::require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
         AdminProposed { current: admin, proposed: new_admin }.publish(&env);
@@ -572,6 +618,7 @@ impl CircuitBreaker {
     /// Accept a pending admin transfer. Must be called by the proposed
     /// admin itself.
     pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         new_admin.require_auth();
         let pending_admin: Address =
             env.storage().instance().get(&DataKey::PendingAdmin).ok_or(Error::NoPendingAdmin)?;
@@ -651,6 +698,7 @@ impl CircuitBreaker {
 
     /// Cancel a pending admin proposal. Only the current admin can cancel.
     pub fn cancel_admin_proposal(env: Env, admin: Address) -> Result<(), Error> {
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         Self::require_admin(&env, &admin)?;
         if !env.storage().instance().has(&DataKey::PendingAdmin) {
             return Err(Error::NoPendingAdmin);
