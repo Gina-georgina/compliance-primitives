@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **audit-log**: `list_writers()` returns the authorized writers (#925), now
+  capped at `MAX_WRITERS` (50) with a `TooManyWriters` error (#926).
+- **audit-log**: `list_entries_in_range(from_ts, to_ts, limit)` and
+  `get_entry_timestamp(index)` (#927).
 - **policy-engine**: admin-gated `pause` and `unpause`, with `Paused` and
   `Unpaused` events (#914).
 - **policy-engine**: `PolicyCreated` and `PolicyRemoved` events carrying the
@@ -36,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **audit-log**: **breaking** — `upgrade` is replaced by the timelocked
+  `propose_upgrade` / `commit_upgrade` / `cancel_upgrade` flow, and the
+  `UpgradePerformed` event by `UpgradeProposed`, `UpgradeCommitted` and
+  `UpgradeCancelled` (#928). See `docs/MIGRATION.md`.
 - **allowlist-token**: `get_allowlist_entry` returns `AllowlistEntryInfo`
   instead of `AllowlistEntry`. The `expiration_ledger` field is unchanged
   (#757).

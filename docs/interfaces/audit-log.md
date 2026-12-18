@@ -7,9 +7,10 @@ An append-only Soroban event log for compliance and governance records.
 | `initialize(admin)` | Configure the authorized writer. |
 | `record(writer, event_type, subject, data)` | Append a structured audit event. |
 | `get_events(subject)` | Read events associated with an address or subject. |
-| `propose_admin(admin, new_admin)` | Propose a new admin; the current admin keeps control. |
-| `accept_admin(new_admin)` | Complete the transfer, called by the proposed admin. |
-| `cancel_admin_proposal(admin)` | Withdraw a pending proposal. |
-| `get_pending_admin()` | Read the proposed admin, if any. |
+| `list_writers()` | Read the authorized writers (at most 50). |
+| `list_entries_in_range(from_ts, to_ts, limit)` | Read entries recorded within an inclusive timestamp range. |
+| `get_entry_timestamp(index)` | Read the ledger timestamp of an entry. |
+| `propose_upgrade` / `commit_upgrade` / `cancel_upgrade` | Timelocked contract upgrade. |
+| `get_pending_upgrade()` | Read the pending upgrade, if any. |
 
 Events are intended for off-chain indexing and on-chain auditability.

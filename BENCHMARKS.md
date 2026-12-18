@@ -634,10 +634,11 @@ To estimate fees, see [Fee Impact on Stellar](#fee-impact-on-stellar), or run
 | `denylist-gate` | `add_to_denylist_with_audit_log` | not measured | not measured | — | — |
 | `jurisdiction-flag` | `is_permitted_jurisdiction` | 97,748 | 37,138 | — | — |
 | `policy-engine` | `evaluate` | not measured | not measured | — | — |
+| `policy-engine` | `evaluate_policy_max_checks` | not measured | not measured | — | — |
 | `compliance-aggregator` | `check_address` | 1,500,000 | 400,000 | — | — |
 | `compliance-aggregator` | `check_address_ordered` | 1,500,000 | 400,000 | — | — |
 | `multisig-admin` | `__check_auth` | 250,000 | 40,000 | — | — |
-| `audit-log` | `record` | 414,336 | 143,012 | — | — |
+| `audit-log` | `record` | 475,867 | 161,406 | — | — |
 | `circuit-breaker` | `is_frozen` | 34,785 | 12,808 | — | — |
 <!-- cost-table:end -->
 

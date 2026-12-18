@@ -82,8 +82,8 @@ Authority and delay differ by contract. Check the contract you deploy:
 
 | Contract | Upgrade entrypoint | Delay |
 |---|---|---|
-| `denylist-gate`, `allowlist-token`, `policy-engine` | `propose_upgrade` / `commit_upgrade` (admin) | Timelocked. The proposal sets `delay_ledgers` and the admin can cancel. |
-| `audit-log`, `circuit-breaker`, `compliance-aggregator`, `multisig-admin` | `upgrade` (admin) | Immediate. |
+| `denylist-gate`, `allowlist-token`, `audit-log`, `policy-engine` | `propose_upgrade` / `commit_upgrade` (admin) | Timelocked. The proposal sets `delay_ledgers` and the admin can cancel. |
+| `circuit-breaker`, `compliance-aggregator`, `multisig-admin` | `upgrade` (admin) | Immediate. |
 | `jurisdiction-flag` | `upgrade` (issuer) | **See the warning below.** |
 
 For a timelocked contract, the window gives you time to notice a bad proposal
