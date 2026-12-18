@@ -478,19 +478,34 @@ data   : {}
 > does not currently emit an `AdminTransferred` event. Indexers must read
 > contract state to track admin changes.
 
-#### `UpgradePerformed`
+#### `UpgradeProposed`
 
-Emitted when the admin upgrades the contract to a new WASM hash.
+Emitted when the admin proposes a timelocked upgrade.
 
 ```
-topics : ["upgrade_performed", <admin: Address>]
-data   : { new_wasm_hash: BytesN<32> }
+topics : ["upgrade_proposed", <admin: Address>]
+data   : { new_wasm: BytesN<32>, activated_at: u64 }
 ```
 
-| Field | Type | Placement | Description |
-|---|---|---|---|
-| `admin` | `Address` | topic | Admin address that performed the upgrade |
-| `new_wasm_hash` | `BytesN<32>` | data | WASM hash the contract was upgraded to |
+`activated_at` is the first ledger sequence at which the upgrade can be committed.
+
+#### `UpgradeCancelled`
+
+Emitted when the admin cancels the pending upgrade.
+
+```
+topics : ["upgrade_cancelled", <admin: Address>]
+data   : {}
+```
+
+#### `UpgradeCommitted`
+
+Emitted when the admin installs the pending upgrade.
+
+```
+topics : ["upgrade_committed", <admin: Address>]
+data   : { new_wasm: BytesN<32> }
+```
 
 ---
 
