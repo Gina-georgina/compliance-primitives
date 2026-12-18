@@ -614,6 +614,21 @@ data   : { "admin": <Address> }
 | `policy_id` | `Symbol` | topic | Id (name) of the removed policy |
 | `admin` | `Address` | data | Admin that removed the policy |
 
+#### `PolicyAdminChanged`
+
+Emitted by `set_policy_admin` when a named policy's admin changes.
+
+```
+topics : ["policy_admin_changed", <policy_id: Symbol>]
+data   : { "new_admin": <Address>, "old_admin": <Address> }
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `policy_id` | `Symbol` | topic | Id (name) of the policy |
+| `old_admin` | `Address` | data | Policy admin before the call |
+| `new_admin` | `Address` | data | Policy admin after the call |
+
 #### `Paused`
 
 Emitted by `pause`. Nothing is emitted if the engine is already paused.
@@ -631,6 +646,18 @@ Emitted by `unpause`. Nothing is emitted if the engine is not paused.
 topics : ["unpaused", <admin: Address>]
 data   : {}
 ```
+
+---
+
+### `audit-log`
+
+Admin transfer events:
+
+| Event | Emitted by | Topics | Data |
+|---|---|---|---|
+| `AdminProposed` | `propose_admin` | `["admin_proposed", <current: Address>]` | `{ "proposed": <Address> }` |
+| `AdminProposalCancelled` | `cancel_admin_proposal` | `["admin_proposal_cancelled", <current: Address>]` | `{}` |
+| `AdminTransferred` | `accept_admin` | `["admin_transferred", <new_admin: Address>]` | `{ "old_admin": <Address> }` |
 
 ---
 
