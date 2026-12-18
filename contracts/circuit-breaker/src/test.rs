@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::testutils::{Address as _, Events as _};
+use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::{xdr, Env, IntoVal, TryFromVal};
 
 fn setup(env: &Env) -> (Address, CircuitBreakerClient<'_>) {
@@ -593,7 +593,6 @@ fn test_add_and_remove_guardian_emit_events() {
 
 #[test]
 fn test_freeze_for_expires_automatically() {
-    use soroban_sdk::testutils::Ledger as _;
     let env = Env::default();
     let (admin, client) = setup(&env);
     let guardian = Address::generate(&env);
@@ -725,4 +724,150 @@ fn test_add_guardian_enforces_max() {
     client.remove_guardian(&admin, &first.unwrap());
     client.add_guardian(&admin, &extra);
     assert_eq!(client.list_guardians().len(), MAX_GUARDIANS);
+}
+
+#[test]
+fn test_freeze_for_rejects_zero_duration() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    assert_eq!(client.try_freeze_for(&admin, &0), Err(Ok(Error::ZeroDuration)));
+    assert!(env.events().all().events().is_empty());
+    assert!(!client.is_frozen());
+    assert_eq!(client.frozen_until(), None);
+}
+
+#[test]
+fn test_frozen_until_timed_freeze() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    assert_eq!(client.frozen_until(), None);
+
+    let until = client.freeze_for(&admin, &10);
+    assert_eq!(client.frozen_until(), Some(u64::from(until)));
+
+    env.ledger().set_sequence_number(until - 1);
+    assert_eq!(client.frozen_until(), Some(u64::from(until)));
+    env.ledger().set_sequence_number(until);
+    assert_eq!(client.frozen_until(), None);
+}
+
+#[test]
+fn test_frozen_until_is_none_for_untimed_freeze() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    client.freeze(&admin, &None);
+    assert_eq!(client.frozen_until(), None);
+
+    // A timed freeze underneath an untimed one does not end the freeze.
+    client.freeze_for(&admin, &10);
+    assert_eq!(client.frozen_until(), None);
+    client.unfreeze(&admin);
+    assert_eq!(client.frozen_until(), None);
+}
+
+#[test]
+fn test_frozen_until_before_initialize() {
+    let env = Env::default();
+    let client = CircuitBreakerClient::new(&env, &env.register(CircuitBreaker, ()));
+    assert_eq!(client.try_frozen_until(), Err(Ok(Error::NotInitialized)));
+}
+
+#[test]
+fn test_list_frozen_scopes() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let mint = Symbol::new(&env, "mint");
+    let transfer = Symbol::new(&env, "transfer");
+    assert!(client.list_frozen_scopes().is_empty());
+
+    client.freeze_scope(&admin, &mint);
+    client.freeze_scope(&admin, &transfer);
+    client.freeze_scope(&admin, &mint);
+    assert_eq!(
+        client.list_frozen_scopes(),
+        Vec::from_array(&env, [mint.clone(), transfer.clone()])
+    );
+
+    client.unfreeze_scope(&admin, &mint);
+    assert_eq!(client.list_frozen_scopes(), Vec::from_array(&env, [transfer.clone()]));
+    client.unfreeze_scope(&admin, &transfer);
+    assert!(client.list_frozen_scopes().is_empty());
+
+    client.freeze(&admin, &None);
+    assert!(client.list_frozen_scopes().is_empty());
+}
+
+fn assert_event(env: &Env, name: &str, admin: &Address) {
+    let topics = event_topics(env, 0);
+    assert_eq!(topics[0], xdr::ScVal::try_from_val(env, &Symbol::new(env, name)).unwrap());
+    assert_eq!(topics[1], address_topic(env, admin));
+}
+
+#[test]
+fn test_upgrade_propose_and_cancel() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let wasm = BytesN::from_array(&env, &[7; 32]);
+    assert_eq!(
+        client.try_propose_upgrade(&admin, &wasm, &(MIN_UPGRADE_DELAY_LEDGERS - 1)),
+        Err(Ok(Error::UpgradeDelayTooShort))
+    );
+    assert_eq!(client.try_cancel_upgrade(&admin), Err(Ok(Error::UpgradeNotReady)));
+
+    client.propose_upgrade(&admin, &wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+    assert_event(&env, "upgrade_proposed", &admin);
+    let activated_at = u64::from(env.ledger().sequence() + MIN_UPGRADE_DELAY_LEDGERS);
+    assert_eq!(
+        client.get_pending_upgrade(),
+        Some(UpgradeState { new_wasm: wasm, activated_at })
+    );
+
+    client.cancel_upgrade(&admin);
+    assert_event(&env, "upgrade_cancelled", &admin);
+    assert_eq!(client.get_pending_upgrade(), None);
+    assert_eq!(client.try_commit_upgrade(&admin), Err(Ok(Error::UpgradeNotReady)));
+}
+
+#[test]
+fn test_commit_upgrade_waits_for_timelock() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    // Smallest module the host accepts: an empty module with the
+    // `contractenvmetav0` section declaring the protocol version.
+    let mut module = std::vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 30, 17];
+    module.extend_from_slice(b"contractenvmetav0");
+    module.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0]);
+    let wasm = env
+        .deployer()
+        .upload_contract_wasm(soroban_sdk::Bytes::from_slice(&env, &module));
+
+    client.propose_upgrade(&admin, &wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+    let ready = env.ledger().sequence() + MIN_UPGRADE_DELAY_LEDGERS;
+    env.ledger().set_sequence_number(ready - 1);
+    assert_eq!(client.try_commit_upgrade(&admin), Err(Ok(Error::UpgradeNotReady)));
+
+    env.ledger().set_sequence_number(ready);
+    client.commit_upgrade(&admin);
+    let events = env.events().all();
+    let committed = xdr::ScVal::try_from_val(&env, &Symbol::new(&env, "upgrade_committed")).unwrap();
+    assert!(events.events().iter().any(|e| {
+        let xdr::ContractEventBody::V0(body) = &e.body;
+        body.topics.first() == Some(&committed)
+    }));
+}
+
+#[test]
+fn test_upgrade_flow_is_admin_only() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let guardian = Address::generate(&env);
+    client.add_guardian(&admin, &guardian);
+    let wasm = BytesN::from_array(&env, &[7; 32]);
+    assert_eq!(
+        client.try_propose_upgrade(&guardian, &wasm, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+    client.propose_upgrade(&admin, &wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+    assert_eq!(client.try_commit_upgrade(&guardian), Err(Ok(Error::NotAuthorized)));
+    assert_eq!(client.try_cancel_upgrade(&guardian), Err(Ok(Error::NotAuthorized)));
 }

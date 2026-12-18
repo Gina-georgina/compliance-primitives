@@ -65,17 +65,16 @@
 
 //! ## Upgradeability
 //!
-//! `upgrade(admin, new_wasm_hash)` lets the configured admin move the
-//! contract's code to a new WASM hash via
-//! `env.deployer().update_current_contract_wasm`, following the same
-//! admin-gated pattern as `compliance-aggregator::upgrade`. Storage (the admin
-//! key, the frozen flag and any pending admin) is untouched by the WASM swap,
-//! so the freeze state survives the upgrade and the contract remains callable
-//! immediately after it. Only the admin can call `upgrade`; any other caller
-//! is rejected with `Error::NotAuthorized`.
+//! Upgrades are timelocked, matching `denylist-gate` and `allowlist-token`.
+//! The admin calls `propose_upgrade(admin, new_wasm, delay_ledgers)` with a
+//! delay of at least [`MIN_UPGRADE_DELAY_LEDGERS`], then `commit_upgrade` once
+//! the delay has elapsed. `cancel_upgrade` drops the proposal, and
+//! `get_pending_upgrade` exposes it for review. There is no single-step
+//! upgrade, so the review window cannot be bypassed. Storage is untouched by
+//! the WASM swap, so the freeze state survives it.
 //!
 //! If a new version changes the storage layout, ship a migration entrypoint
-//! alongside it and call it after `upgrade`. See `STORAGE_VERSIONING.md`.
+//! alongside it and call it after `commit_upgrade`. See `STORAGE_VERSIONING.md`.
 
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contractmeta,
@@ -97,6 +96,8 @@ pub const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO;
 /// `remove_guardian` and `is_guardian`, which iterate the guardian list.
 pub const MAX_GUARDIANS: u32 = 10;
 
+/// Minimum upgrade review window, approximately one day at five seconds per ledger.
+pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 
 /// Maximum number of freeze incidents retained in instance storage.
 pub const MAX_FREEZE_HISTORY: u32 = 10;
@@ -115,6 +116,19 @@ enum DataKey {
     FrozenUntil,
     /// Per-operation freeze flag set by `freeze_scope`.
     FrozenScope(Symbol),
+    /// Index of the scopes with a `FrozenScope` flag, in freeze order.
+    FrozenScopes,
+    /// Upgrade proposal awaiting its timelock.
+    PendingUpgrade,
+}
+
+/// Delayed upgrade proposal state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeState {
+    pub new_wasm: BytesN<32>,
+    /// First ledger sequence at which the upgrade can be committed.
+    pub activated_at: u64,
 }
 
 /// One freeze incident. `until` is `None` while the breaker remains frozen
@@ -223,13 +237,28 @@ pub struct GuardianRemoved {
     pub guardian: Address,
 }
 
-/// Emitted whenever the contract is upgraded to a new WASM implementation,
-/// for on-chain auditability of the upgrade path.
+/// Emitted when an upgrade is proposed via `propose_upgrade`.
 #[contractevent]
-pub struct UpgradePerformed {
+pub struct UpgradeProposed {
     #[topic]
     pub admin: Address,
-    pub new_wasm_hash: BytesN<32>,
+    pub new_wasm: BytesN<32>,
+    pub activated_at: u64,
+}
+
+/// Emitted when a pending upgrade is dropped via `cancel_upgrade`.
+#[contractevent]
+pub struct UpgradeCancelled {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Emitted when a pending upgrade is installed via `commit_upgrade`.
+#[contractevent]
+pub struct UpgradeCommitted {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm: BytesN<32>,
 }
 
 #[contracterror]
@@ -242,6 +271,12 @@ pub enum Error {
     NoPendingAdmin = 4,
     PendingAdminMismatch = 5,
     TooManyGuardians = 6,
+    /// `freeze_for` was called with a duration of zero ledgers.
+    ZeroDuration = 8,
+    /// No upgrade is pending, or its timelock has not elapsed.
+    UpgradeNotReady = 9,
+    /// The proposed delay is below `MIN_UPGRADE_DELAY_LEDGERS`.
+    UpgradeDelayTooShort = 10,
 }
 
 #[contract]
@@ -281,9 +316,13 @@ impl CircuitBreaker {
     /// guardian. The freeze lifts automatically once the current ledger
     /// sequence reaches `current + ledgers`, unless extended by another
     /// `freeze_for` call or made permanent with `freeze`. A later
-    /// `freeze_for` never shortens an existing timed freeze.
+    /// `freeze_for` never shortens an existing timed freeze. Fails with
+    /// `Error::ZeroDuration` if `ledgers` is zero.
     pub fn freeze_for(env: Env, caller: Address, ledgers: u32) -> Result<u32, Error> {
         Self::require_admin_or_guardian(&env, &caller)?;
+        if ledgers == 0 {
+            return Err(Error::ZeroDuration);
+        }
         let requested = env.ledger().sequence().saturating_add(ledgers);
         let existing: u32 = env
             .storage()
@@ -311,6 +350,11 @@ impl CircuitBreaker {
         env.storage()
             .instance()
             .set(&DataKey::FrozenScope(scope.clone()), &true);
+        let mut scopes = Self::frozen_scopes(&env);
+        if !scopes.contains(&scope) {
+            scopes.push_back(scope.clone());
+            env.storage().instance().set(&DataKey::FrozenScopes, &scopes);
+        }
         Self::extend_instance_ttl(&env);
         ScopeFrozen { caller, scope }.publish(&env);
         Ok(())
@@ -325,6 +369,11 @@ impl CircuitBreaker {
             return Ok(());
         }
         env.storage().instance().remove(&key);
+        let mut scopes = Self::frozen_scopes(&env);
+        if let Some(index) = scopes.first_index_of(&scope) {
+            scopes.remove(index);
+            env.storage().instance().set(&DataKey::FrozenScopes, &scopes);
+        }
         Self::extend_instance_ttl(&env);
         ScopeUnfrozen { admin, scope }.publish(&env);
         Ok(())
@@ -342,6 +391,13 @@ impl CircuitBreaker {
             .instance()
             .get(&DataKey::FrozenScope(scope))
             .unwrap_or(false))
+    }
+
+    /// Returns every scope frozen via `freeze_scope`, in the order they were
+    /// frozen. A global freeze covers all scopes but is not reflected here;
+    /// check `is_frozen` for that.
+    pub fn list_frozen_scopes(env: Env) -> Vec<Symbol> {
+        Self::frozen_scopes(&env)
     }
 
     /// Unfreeze is admin-only: resuming flows is deliberately harder than
@@ -407,6 +463,25 @@ impl CircuitBreaker {
             .storage()
             .instance()
             .get(&DataKey::FrozenSince))
+    }
+
+    /// Returns the ledger sequence at which the active timed freeze lapses
+    /// (the first ledger at which it is no longer in effect).
+    ///
+    /// Returns `None` if the breaker is not frozen, if the timed freeze has
+    /// already lapsed, or if an untimed `freeze` is active, since that one
+    /// only ends with `unfreeze`. Returns `Err(Error::NotInitialized)` before
+    /// `initialize`.
+    pub fn frozen_until(env: Env) -> Result<Option<u64>, Error> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(Error::NotInitialized);
+        }
+        let untimed: bool = env.storage().instance().get(&DataKey::Frozen).unwrap_or(false);
+        if untimed || !Self::timed_freeze_active(&env) {
+            return Ok(None);
+        }
+        let until: Option<u32> = env.storage().instance().get(&DataKey::FrozenUntil);
+        Ok(until.map(u64::from))
     }
 
     /// Returns the current admin address, or `Err(Error::NotInitialized)` if
@@ -511,17 +586,67 @@ impl CircuitBreaker {
         Ok(())
     }
 
-    /// Upgrade the contract WASM. Admin-only.
-    ///
-    /// Swaps the code behind this contract ID to `new_wasm_hash` (which must
-    /// already be uploaded to the network). The admin, frozen flag and pending
-    /// admin are preserved across the upgrade. See the module-level
-    /// "Upgradeability" section for the full procedure.
-    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+    /// Propose an upgrade to `new_wasm`, the hash of already-uploaded WASM.
+    /// Admin-only. It can be committed once `delay_ledgers` (at least
+    /// [`MIN_UPGRADE_DELAY_LEDGERS`]) have passed. A new proposal replaces any
+    /// pending one and restarts the delay.
+    pub fn propose_upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm: BytesN<32>,
+        delay_ledgers: u32,
+    ) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
-        UpgradePerformed { admin, new_wasm_hash: new_wasm_hash.clone() }.publish(&env);
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        if delay_ledgers < MIN_UPGRADE_DELAY_LEDGERS {
+            return Err(Error::UpgradeDelayTooShort);
+        }
+        let activated_at =
+            u64::from(env.ledger().sequence()).saturating_add(u64::from(delay_ledgers));
+        env.storage().instance().set(
+            &DataKey::PendingUpgrade,
+            &UpgradeState { new_wasm: new_wasm.clone(), activated_at },
+        );
+        Self::extend_instance_ttl(&env);
+        UpgradeProposed { admin, new_wasm, activated_at }.publish(&env);
         Ok(())
+    }
+
+    /// Install the pending upgrade. Admin-only. Fails with
+    /// `Error::UpgradeNotReady` if none is pending or its delay has not
+    /// elapsed.
+    pub fn commit_upgrade(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        let state: UpgradeState = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(Error::UpgradeNotReady)?;
+        if u64::from(env.ledger().sequence()) < state.activated_at {
+            return Err(Error::UpgradeNotReady);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Self::extend_instance_ttl(&env);
+        env.deployer().update_current_contract_wasm(state.new_wasm.clone());
+        UpgradeCommitted { admin, new_wasm: state.new_wasm }.publish(&env);
+        Ok(())
+    }
+
+    /// Cancel the pending upgrade. Admin-only. Fails with
+    /// `Error::UpgradeNotReady` if none is pending.
+    pub fn cancel_upgrade(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        if !env.storage().instance().has(&DataKey::PendingUpgrade) {
+            return Err(Error::UpgradeNotReady);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Self::extend_instance_ttl(&env);
+        UpgradeCancelled { admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Return the pending upgrade and its activation ledger, if one exists.
+    pub fn get_pending_upgrade(env: Env) -> Option<UpgradeState> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 
     /// Cancel a pending admin proposal. Only the current admin can cancel.
@@ -555,6 +680,10 @@ impl CircuitBreaker {
             .get(&DataKey::FrozenUntil)
             .unwrap_or(0);
         env.ledger().sequence() < until
+    }
+
+    fn frozen_scopes(env: &Env) -> Vec<Symbol> {
+        env.storage().instance().get(&DataKey::FrozenScopes).unwrap_or_else(|| Vec::new(env))
     }
 
     fn guardians(env: &Env) -> Vec<Address> {

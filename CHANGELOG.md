@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **circuit-breaker**: timelocked `propose_upgrade`, `commit_upgrade` and
+  `cancel_upgrade`, plus `get_pending_upgrade`. These replace the single-step
+  `upgrade` (#933).
+- **circuit-breaker**: `list_frozen_scopes()` (#934) and `frozen_until()` (#936).
+- **circuit-breaker**: `freeze_for` rejects a zero duration with
+  `ZeroDuration` (#935).
 - **audit-log**: `list_writers()` returns the authorized writers (#925), now
   capped at `MAX_WRITERS` (50) with a `TooManyWriters` error (#926).
 - **audit-log**: `list_entries_in_range(from_ts, to_ts, limit)` and
