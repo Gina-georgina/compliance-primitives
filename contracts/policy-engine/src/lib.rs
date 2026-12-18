@@ -397,6 +397,8 @@ pub enum Error {
     /// Returned by `create_policy` when the engine already holds
     /// [`MAX_POLICIES`] named policies.
     TooManyPolicies = 14,
+    /// Returned by `evaluate_with_amount` when the amount is below zero.
+    NegativeAmount = 15,
 }
 
 /// Default maximum number of checks that can be registered in a single
@@ -414,6 +416,9 @@ pub const MAX_CHECKS_HARD_LIMIT: u32 = 32;
 /// unbounded count would grow instance storage, and the cost of every call
 /// that loads it, without limit.
 pub const MAX_POLICIES: u32 = 32;
+
+/// Maximum number of policy ids returned by one `list_policies` call.
+pub const MAX_POLICY_PAGE_SIZE: u32 = 20;
 
 /// Extend the contract's instance storage when its remaining TTL drops below
 /// this many ledgers (~7 days at ~5s/ledger).
@@ -503,6 +508,15 @@ pub struct PolicyRemoved {
     #[topic]
     pub policy_id: Symbol,
     pub admin: Address,
+}
+
+/// Emitted when a named policy's admin is changed via `set_policy_admin`.
+#[contractevent]
+pub struct PolicyAdminChanged {
+    #[topic]
+    pub policy_id: Symbol,
+    pub old_admin: Address,
+    pub new_admin: Address,
 }
 
 /// Carries information about a failed check. Serializable on-chain, so it can
@@ -668,7 +682,7 @@ impl PolicyEngine {
     }
 
     /// Reassign the admin of a named policy. Only the current policy admin
-    /// (or the contract admin) may call this.
+    /// (or the contract admin) may call this. Emits [`PolicyAdminChanged`].
     pub fn set_policy_admin(
         env: Env,
         admin: Address,
@@ -682,11 +696,13 @@ impl PolicyEngine {
             .get(&DataKey::Policies)
             .ok_or(Error::NotInitialized)?;
         let mut policy = policies.get(name.clone()).ok_or(Error::PolicyNotFound)?;
-        policy.admin = new_admin;
+        let old_admin = policy.admin;
+        policy.admin = new_admin.clone();
         policy.policy_version = policy.policy_version.saturating_add(1);
-        policies.set(name, policy);
+        policies.set(name.clone(), policy);
         env.storage().instance().set(&DataKey::Policies, &policies);
         Self::extend_instance_ttl(&env);
+        PolicyAdminChanged { policy_id: name, old_admin, new_admin }.publish(&env);
         Ok(())
     }
 
@@ -1023,6 +1039,26 @@ impl PolicyEngine {
         Ok(passed)
     }
 
+    /// Like `evaluate_policy`, but takes the transfer `amount`, if known.
+    ///
+    /// A negative amount is rejected with `Err(Error::NegativeAmount)` before
+    /// the policy is loaded or any check runs. Zero and `None` are accepted.
+    ///
+    /// No current [`CheckKind`] is amount-aware, so a valid amount does not
+    /// change the decision: the result is the same as `evaluate_policy`.
+    pub fn evaluate_with_amount(
+        env: Env,
+        name: Symbol,
+        from: Address,
+        to: Address,
+        amount: Option<i128>,
+    ) -> Result<bool, Error> {
+        if amount.is_some_and(|value| value < 0) {
+            return Err(Error::NegativeAmount);
+        }
+        Self::evaluate_policy(env, name, from, to)
+    }
+
     /// Evaluate the current policy for multiple address pairs (transfers) in a single call.
     ///
     /// Returns a `Vec<bool>` containing the pass/fail status for each pair in the same order.
@@ -1067,21 +1103,6 @@ impl PolicyEngine {
         Ok((passed, failure))
     }
 
-    /// Evaluate the named policy `name` for `(from, to)`.
-    ///
-    /// Same semantics as `evaluate`, but against a specific named policy
-    /// rather than the default one.
-    pub fn evaluate_policy(
-        env: Env,
-        name: Symbol,
-        from: Address,
-        to: Address,
-    ) -> Result<bool, Error> {
-        let policy = Self::load_policy(&env, &name)?;
-        let (passed, _, _) = Self::evaluate_inner(&env, &name, &policy, &from, &to)?;
-        Ok(passed)
-    }
-
     /// Like `evaluate_verbose`, but against the named policy `name`.
     pub fn evaluate_policy_verbose(
         env: Env,
@@ -1090,7 +1111,7 @@ impl PolicyEngine {
         to: Address,
     ) -> Result<(bool, Option<CheckFailure>), Error> {
         let policy = Self::load_policy(&env, &name)?;
-        let (passed, failure, _) = Self::evaluate_inner(&env, &name, &policy, &from, &to)?;
+        let (passed, failure, _) = Self::evaluate_inner(&env, &policy, &from, &to)?;
         Ok((passed, failure))
     }
 
@@ -1361,6 +1382,28 @@ impl PolicyEngine {
     }
 
     /// Returns the current version of a named policy.
+    ///
+    /// A policy starts at version 1 when created by `initialize` (the default
+    /// policy) or `create_policy`. Each successful call below adds 1 to the
+    /// version of the policy it targets, even if the new value equals the old:
+    ///
+    /// - `add_check` / `add_check_to_policy`
+    /// - `remove_check` / `remove_check_from_policy`
+    /// - `swap_checks` / `swap_checks_in_policy`
+    /// - `clear_checks` / `clear_checks_in_policy`
+    /// - `set_max_checks`
+    /// - `set_policy_admin`
+    ///
+    /// The unnamed variants target the default policy. Failed calls, reads and
+    /// evaluations never change the version.
+    ///
+    /// **Caching:** these engine-wide calls do not change any policy version,
+    /// though some can change evaluation results: `set_circuit_breaker`,
+    /// `pause`, `unpause`, `propose_upgrade`, `commit_upgrade` and
+    /// `cancel_upgrade`. State changes inside a check contract (e.g. a new
+    /// denylist entry) are not reflected either, so the version is safe for
+    /// caching policy configuration but not evaluation results. Removing and
+    /// recreating a policy under the same name resets its version to 1.
     pub fn get_policy_version(env: Env, name: Symbol) -> Result<u32, Error> {
         let policy = Self::load_policy(&env, &name)?;
         Ok(policy.policy_version)

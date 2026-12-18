@@ -1192,8 +1192,46 @@ fn test_list_policies_empty_page() {
     let uninitialized = PolicyEngineClient::new(&env, &env.register(PolicyEngine, ()));
     assert_eq!(uninitialized.list_policies(&0, &10).len(), 0);
 
-    let deny_id = setup_denylist(&env);
-    let juri_id = setup_j
+    let (_admin, _id, client) = setup_engine_all(&env);
+    assert_eq!(client.list_policies(&0, &0).len(), 0);
+    assert_eq!(client.list_policies(&1, &10).len(), 0);
+    assert_eq!(client.list_policies(&u32::MAX, &u32::MAX).len(), 0);
+}
+
+#[test]
+fn test_list_policies_partial_page() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _id, client) = setup_engine_all(&env);
+    let mint = Symbol::new(&env, "mint");
+    let redeem = Symbol::new(&env, "redeem");
+    client.create_policy(&admin, &redeem, &CombineOp::All);
+    client.create_policy(&admin, &mint, &CombineOp::Any);
+
+    let default = Symbol::new(&env, "default");
+    assert_eq!(client.list_policies(&0, &10), vec![&env, default, mint.clone(), redeem.clone()]);
+    assert_eq!(client.list_policies(&1, &10), vec![&env, mint, redeem]);
+}
+
+#[test]
+fn test_list_policies_full_pages_are_bounded() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _id, client) = setup_engine_all(&env);
+    // With the default policy this makes MAX_POLICY_PAGE_SIZE + 1 ids.
+    for i in 0..MAX_POLICY_PAGE_SIZE {
+        let name = Symbol::new(&env, &std::format!("policy_{i}"));
+        client.create_policy(&admin, &name, &CombineOp::All);
+    }
+
+    let first = client.list_policies(&0, &u32::MAX);
+    assert_eq!(first.len(), MAX_POLICY_PAGE_SIZE);
+    let second = client.list_policies(&MAX_POLICY_PAGE_SIZE, &u32::MAX);
+    assert_eq!(second.len(), 1);
+    assert!(!first.contains(second.get(0).unwrap()));
+    assert_eq!(client.list_policies(&0, &2).len(), 2);
+}
+
 #[test]
 fn create_policy_rejects_beyond_max_policies() {
     extern crate std;
@@ -1219,4 +1257,113 @@ fn create_policy_rejects_beyond_max_policies() {
     // Removing one frees a slot again.
     client.remove_policy(&admin, &Symbol::new(&env, "p1"));
     client.create_policy(&admin, &overflow, &CombineOp::All);
+}
+
+// ---------------------------------------------------------------------------
+// Tests for issues #921, #922 and #923
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_evaluate_with_amount_rejects_negative_amounts() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, _id, client) = setup_engine_all(&env);
+    let name = Symbol::new(&env, "default");
+    let (from, to) = (Address::generate(&env), Address::generate(&env));
+
+    for amount in [-1, i128::MIN] {
+        assert_eq!(
+            client.try_evaluate_with_amount(&name, &from, &to, &Some(amount)),
+            Err(Ok(Error::NegativeAmount))
+        );
+    }
+    for amount in [Some(0), Some(1), Some(i128::MAX), None] {
+        assert!(client.evaluate_with_amount(&name, &from, &to, &amount));
+    }
+}
+
+#[test]
+fn test_evaluate_with_amount_still_applies_policy() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _id, client) = setup_engine_all(&env);
+    let deny_id = setup_denylist(&env);
+    client.add_check(&admin, &CheckKind::Denylist(DenylistCheck { contract: deny_id.clone() }));
+    let (from, to) = (Address::generate(&env), Address::generate(&env));
+    MockDenylistClient::new(&env, &deny_id).add_to_denylist(&to);
+
+    assert!(!client.evaluate_with_amount(&Symbol::new(&env, "default"), &from, &to, &Some(0)));
+}
+
+#[test]
+fn test_policy_version_bumps_on_each_mutation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _id, client) = setup_engine_all(&env);
+    let name = Symbol::new(&env, "default");
+    let check = CheckKind::Denylist(DenylistCheck { contract: setup_denylist(&env) });
+    assert_eq!(client.get_policy_version(&name), 1);
+
+    client.add_check(&admin, &check);
+    assert_eq!(client.get_policy_version(&name), 2);
+    client.add_check(&admin, &check);
+    assert_eq!(client.get_policy_version(&name), 3);
+    client.swap_checks(&admin, &0, &1);
+    assert_eq!(client.get_policy_version(&name), 4);
+    client.remove_check(&admin, &0);
+    assert_eq!(client.get_policy_version(&name), 5);
+    client.clear_checks(&admin);
+    assert_eq!(client.get_policy_version(&name), 6);
+    client.set_max_checks(&admin, &name, &4);
+    assert_eq!(client.get_policy_version(&name), 7);
+    client.set_policy_admin(&admin, &name, &Address::generate(&env));
+    assert_eq!(client.get_policy_version(&name), 8);
+
+    client.set_circuit_breaker(&admin, &setup_circuit_breaker(&env));
+    client.pause(&admin);
+    client.unpause(&admin);
+    assert_eq!(client.get_policy_version(&name), 8);
+}
+
+#[test]
+fn test_set_policy_admin_event_payload() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, engine_id, client) = setup_engine_all(&env);
+    let name = Symbol::new(&env, "transfer");
+    client.create_policy(&admin, &name, &CombineOp::All);
+    let (first, second) = (Address::generate(&env), Address::generate(&env));
+
+    let data = |old: &Address, new: &Address| -> Val {
+        Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (Symbol::new(&env, "new_admin"), new.to_val()),
+                (Symbol::new(&env, "old_admin"), old.to_val()),
+            ],
+        )
+        .into_val(&env)
+    };
+    // The second call is made by the contract admin, so `old_admin` must be
+    // the stored policy admin rather than the caller.
+    for (old, new) in [(&admin, &first), (&first, &second)] {
+        client.set_policy_admin(&admin, &name, new);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    engine_id.clone(),
+                    (Symbol::new(&env, "policy_admin_changed"), name.clone()).into_val(&env),
+                    data(old, new),
+                ),
+            ]
+        );
+    }
+
+    assert_eq!(
+        client.try_set_policy_admin(&first, &name, &first),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert!(env.events().all().events().is_empty());
 }

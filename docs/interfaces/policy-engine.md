@@ -15,7 +15,7 @@ A configurable policy composition contract that evaluates denylist and jurisdict
 | `add_check(admin, name, check)` | Add a configured compliance check to a named policy. |
 | `remove_check(admin, name, index)` | Remove a configured check from a named policy. |
 | `evaluate_policy(name, address) -> bool` | Return the combined decision for the named policy against `address`. |
-| `evaluate_with_amount(name, address, amount) -> bool` | Return the combined decision for the named policy, passing an optional amount to amount-aware checks. |
+| `evaluate_with_amount(name, from, to, amount) -> bool` | Return the combined decision for the named policy. Rejects a negative `amount` with `NegativeAmount`. |
 | `evaluate(from, to) -> bool` | Return the combined policy decision for the default policy. |
 | `evaluate_verbose(from, to) -> (bool, Option<CheckFailure>)` | Return the combined policy decision together with failure details when the policy rejects. |
 | `get_policy(name)` | Read a named policy, including its `policy_version` and `max_checks`. |
@@ -58,7 +58,7 @@ Evaluation emits a `PolicyResult` event with the following fields:
 
 ## Amount-aware checks
 
-`evaluate_with_amount(name, address, amount)` passes an optional amount to checks that implement the extended trait in `compliance-check`, enabling amount limits such as travel-rule thresholds. Checks that are not amount-aware ignore the amount.
+`evaluate_with_amount(name, from, to, amount)` takes an optional `i128` amount. A negative amount fails with `NegativeAmount` (15); zero is valid. No built-in check is amount-aware yet, so a valid amount does not affect the decision.
 
 ## Failure reporting semantics
 
