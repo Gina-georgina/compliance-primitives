@@ -218,6 +218,7 @@ pub fn require_not_paused_scope(env: &Env, scope: PauseScope) {
 }
 
 /// Return `Err(err)` if the contract is globally paused or `scope` is paused.
+#[must_use]
 pub fn require_not_paused_scope_or<E>(env: &Env, scope: PauseScope, err: E) -> Result<(), E> {
     if is_paused_scope(env, scope) {
         Err(err)
@@ -440,6 +441,7 @@ pub fn require_not_paused(env: &Env) {
 ///     // ...
 /// }
 /// ```
+#[must_use]
 pub fn require_not_paused_or<E>(env: &Env, err: E) -> Result<(), E> {
     if is_paused(env) {
         Err(err)
@@ -482,6 +484,7 @@ pub fn require_paused(env: &Env) {
 ///     // ...
 /// }
 /// ```
+#[must_use]
 pub fn require_paused_or<E>(env: &Env, err: E) -> Result<(), E> {
     if !is_paused(env) {
         Err(err)
