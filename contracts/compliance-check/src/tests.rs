@@ -35,7 +35,8 @@ use denylist_gate::{DenylistGate, DenylistGateClient};
 use jurisdiction_flag::{JurisdictionFlag, JurisdictionFlagClient};
 
 use crate::{
-    CODE_ALLOWED, CODE_DENYLISTED, CODE_NOT_ALLOWLISTED, CODE_NO_JURISDICTION, INTERFACE_VERSION,
+    CheckResult, ComplianceCheck, MockComplianceCheck, CODE_ALLOWED, CODE_DENYLISTED,
+    CODE_NOT_ALLOWLISTED, CODE_NO_JURISDICTION, INTERFACE_VERSION,
 };
 
 // ---------------------------------------------------------------------------
@@ -300,6 +301,20 @@ fn test_jurisdiction_flag_is_not_compliant_with_no_jurisdiction() {
 // Cross-contract generic composition: the whole point of the trait
 // ---------------------------------------------------------------------------
 
+/// Generic helper bounded by `ComplianceCheck`: works for any implementer,
+/// including the reference mock.
+fn assert_compliant_generic<C: ComplianceCheck>(
+    checker: &C,
+    env: &Env,
+    address: &Address,
+    expected_code: u32,
+) -> CheckResult {
+    let result = checker.is_compliant(env, address);
+    assert!(result.allowed, "expected is_compliant to allow");
+    assert_eq!(result.code, expected_code);
+    result
+}
+
 /// Demonstrate that a single generic function can call is_compliant on all
 /// three contracts without knowing which one it is talking to.  This test
 /// is the primary evidence that the trait enables polymorphic composition.
@@ -336,6 +351,20 @@ fn test_all_three_contracts_implement_is_compliant_polymorphically() {
     let jurisdiction_result = s.jurisdiction.is_compliant(&bob);
     assert!(!jurisdiction_result.allowed);
     assert_eq!(jurisdiction_result.code, CODE_NO_JURISDICTION);
+
+    // The reference mock must behave identically through the same generic
+    // helper, in both allowed and denied configurations.
+    let allowed_mock = MockComplianceCheck::new(&env, true, CODE_ALLOWED);
+    let allowed_result = assert_compliant_generic(&allowed_mock, &env, &alice, CODE_ALLOWED);
+    assert!(allowed_result.allowed);
+    assert_eq!(allowed_result.code, CODE_ALLOWED);
+    assert_eq!(allowed_mock.interface_version(&env), INTERFACE_VERSION);
+
+    let denied_mock = MockComplianceCheck::new(&env, false, CODE_DENYLISTED);
+    let denied_result = denied_mock.is_compliant(&env, &bob);
+    assert!(!denied_result.allowed);
+    assert_eq!(denied_result.code, CODE_DENYLISTED);
+    assert_eq!(denied_mock.interface_version(&env), INTERFACE_VERSION);
 }
 
 // ---------------------------------------------------------------------------

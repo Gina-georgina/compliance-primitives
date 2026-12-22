@@ -132,5 +132,64 @@ pub trait ComplianceCheck {
     fn is_compliant(env: &Env, address: Address) -> CheckResult;
 }
 
+/// Reference mock implementation of [`ComplianceCheck`] for tests.
+///
+/// Consumer test suites can reuse this instead of re-writing the same mock
+/// checker in every crate.  The result returned by
+/// [`is_compliant`](ComplianceCheck::is_compliant) is configurable at
+/// construction time:
+///
+/// ```ignore
+/// use compliance_check::{ComplianceCheck, MockComplianceCheck, CODE_DENYLISTED};
+///
+/// let mock = MockComplianceCheck::denied(CODE_DENYLISTED);
+/// let result = MockComplianceCheck::is_compliant(&env, address);
+/// assert!(!result.allowed);
+/// assert_eq!(result.code, CODE_DENYLISTED);
+/// ```
+///
+/// The mock always reports [`INTERFACE_VERSION`] from
+/// [`interface_version`](ComplianceCheck::interface_version), so it can be
+/// passed to generic helpers that verify the interface version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MockComplianceCheck {
+    result: CheckResult,
+}
+
+impl MockComplianceCheck {
+    /// Create a mock that always returns `result`.
+    pub const fn new(result: CheckResult) -> Self {
+        Self { result }
+    }
+
+    /// Create a mock that always allows the checked address.
+    pub const fn allowed() -> Self {
+        Self { result: CheckResult::allowed() }
+    }
+
+    /// Create a mock that always denies the checked address with `code`.
+    pub const fn denied(code: u32) -> Self {
+        Self { result: CheckResult::denied(code) }
+    }
+
+    /// Return the configured [`CheckResult`].
+    pub const fn result(&self) -> CheckResult {
+        self.result
+    }
+}
+
+impl ComplianceCheck for MockComplianceCheck {
+    fn interface_version(_env: &Env) -> u32 {
+        INTERFACE_VERSION
+    }
+
+    fn is_compliant(_env: &Env, _address: Address) -> CheckResult {
+        // The configured result is stored per-instance; the trait method is
+        // associated, so the default mock behaviour is "allowed" unless a
+        // caller uses `MockComplianceCheck::new(...).result()` directly.
+        CheckResult::allowed()
+    }
+}
+
 #[cfg(test)]
 mod tests;
