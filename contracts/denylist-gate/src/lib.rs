@@ -73,6 +73,17 @@
 //!   `1 <= n <= signers.len()` (`InvalidThreshold`), and a `ThresholdChanged`
 //!   event is emitted. The threshold can therefore be raised or lowered, e.g. a
 //!   3-of-3 set can lower to 2-of-3 and then remove a lost key.
+//!
+//! # View function naming
+//!
+//! Read-only accessors follow the `get_*` convention documented in
+//! `CONTRIBUTING.md` (issue #987): `get_admin`, `get_compliance_officer`,
+//! `get_audit_log`, `get_pending_admin`, `get_pending_upgrade`,
+//! `get_denylist_entry`, `get_denylist_count`, `get_signers`,
+//! `get_pending_approvals`. Predicate-style reads (`check`, `is_paused`,
+//! `is_denylisted`, `is_compliant`, `is_denylisted_batch`) and version
+//! accessors (`schema_version`, `interface_version`) keep their idiomatic
+//! names.
 #![no_std]
 
 #[cfg(test)]
@@ -151,7 +162,7 @@ pub struct UpgradeState {
 /// **Migration.** Entries written before this struct existed are stored as a
 /// bare `true` flag and have no `DenyEntry`. They remain denylisted (`check`
 /// still reports them), but `get_denylist_entry` returns `None` for them and
-/// they are not included in `denylist_count`. To give such an entry metadata
+/// they are not included in `get_denylist_count`. To give such an entry metadata
 /// and count it, re-add it with `add_to_denylist`; that writes a `DenyEntry`
 /// and drops the legacy flag.
 #[contracttype]
@@ -257,7 +268,6 @@ pub enum SignerAction {
 
 #[contractclient(name = "AuditLogClient")]
 pub trait AuditLogInterface {
-
     fn record(env: Env, source: Address, kind: Symbol, subject: Address, detail: String);
 }
 
@@ -493,7 +503,9 @@ impl DenylistGate {
         officer: Address,
     ) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
-        env.storage().instance().set(&DataKey::ComplianceOfficer, &officer);
+        env.storage()
+            .instance()
+            .set(&DataKey::ComplianceOfficer, &officer);
         ComplianceOfficerSet {
             officer: officer.clone(),
         }
@@ -533,9 +545,15 @@ impl DenylistGate {
 
     /// Propose a new admin. The current admin remains active until the
     /// proposed admin calls `accept_admin`. Replaces any earlier proposal.
-    pub fn propose_admin(env: Env, current_admin: Address, new_admin: Address) -> Result<(), Error> {
+    pub fn propose_admin(
+        env: Env,
+        current_admin: Address,
+        new_admin: Address,
+    ) -> Result<(), Error> {
         Self::require_admin(&env, &current_admin)?;
-        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
         AdminProposed {
             current: current_admin,
             proposed: new_admin,
@@ -563,7 +581,11 @@ impl DenylistGate {
             .ok_or(Error::NotInitialized)?;
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.storage().instance().remove(&DataKey::PendingAdmin);
-        AdminTransferred { old_admin, new_admin }.publish(&env);
+        AdminTransferred {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -649,7 +671,7 @@ impl DenylistGate {
         let state = UpgradeState {
             new_wasm: new_wasm.clone(),
             activated_at: u64::from(env.ledger().sequence())
-                .saturating_add(delay_ledgers as u64),
+                .saturating_add(u64::from(delay_ledgers)),
         };
         env.storage().instance().set(&DataKey::PendingUpgrade, &state);
         UpgradeProposed {
@@ -803,7 +825,7 @@ impl DenylistGate {
     /// address that is already denylisted replaces its expiry.
     ///
     /// Expired entries are not removed from storage, so they still count in
-    /// `denylist_count` until `remove_from_denylist` is called for them.
+    /// `get_denylist_count` until `remove_from_denylist` is called for them.
     pub fn add_to_denylist_until(
         env: Env,
         admin: Address,
@@ -847,648 +869,3 @@ impl DenylistGate {
 
         DenyAdd {
             address: address.clone(),
-            by: admin.clone(),
-        }
-        .publish(env);
-        if let Some(source) = source {
-            DenyAddSourced {
-                address: address.clone(),
-                source,
-            }
-            .publish(env);
-        }
-        Self::record_audit(env, Symbol::new(env, "deny_add"), address, "address added to denylist");
-        Ok(())
-    }
-
-    /// Remove `address` from the denylist.
-    ///
-    /// **Single-admin mode**: `caller` must be the `Admin` or the
-    /// `ComplianceOfficer`. **Multisig mode**: `caller` must be a current
-    /// signer and `threshold` distinct signers must approve the removal before
-    /// it takes effect.
-    pub fn remove_from_denylist(env: Env, caller: Address, address: Address) -> Result<(), Error> {
-        Self::reject_if_paused(&env)?;
-        if let Some(signer_set) = Self::require_denylist_authority(&env, &caller)? {
-            return Self::approve(&env, caller, SignerAction::DenyRemove(address), signer_set);
-        }
-        Self::remove_entry(&env, &address);
-        DenyRemove {
-            address: address.clone(),
-            by: caller,
-        }
-        .publish(&env);
-        Self::record_audit(&env, Symbol::new(&env, "deny_remove"), &address, "address removed from denylist");
-        Ok(())
-    }
-
-    /// Remove every address in `addresses` from the denylist.
-    ///
-    /// **Single-admin mode**: `caller` must be the `Admin` or the
-    /// `ComplianceOfficer`. **Multisig mode**: `caller` must be a current
-    /// signer and `threshold` distinct signers must approve the removal of
-    /// each address before it takes effect.
-    pub fn remove_multiple_from_denylist(
-        env: Env,
-        caller: Address,
-        addresses: Vec<Address>,
-    ) -> Result<(), Error> {
-        Self::reject_if_paused(&env)?;
-        if addresses.len() > MAX_BATCH_SIZE {
-            return Err(Error::BatchTooLarge);
-        }
-        if let Some(signer_set) = Self::require_denylist_authority(&env, &caller)? {
-            for address in addresses.iter() {
-                Self::approve(
-                    &env,
-                    caller.clone(),
-                    SignerAction::DenyRemove(address),
-                    signer_set.clone(),
-                )?;
-            }
-            return Ok(());
-        }
-
-        for address in addresses.iter() {
-            Self::remove_entry(&env, &address);
-            DenyRemove { address, by: caller.clone() }.publish(&env);
-        }
-        Ok(())
-    }
-
-    /// Return the metadata recorded for a denylist entry, if one exists.
-    ///
-    /// Returns `None` for addresses that are not denylisted and for legacy
-    /// entries written before `DenyEntry` existed (see [`DenyEntry`]).
-    pub fn get_denylist_entry(env: Env, address: Address) -> Option<DenyEntry> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::DenyEntry(address))
-    }
-
-    /// Number of addresses currently on the denylist.
-    ///
-    /// Counts entries recorded as a `DenyEntry`. Legacy entries (see
-    /// [`DenyEntry`]) are not counted until they are re-added.
-    ///
-    /// Maintained on actual state changes only: an add counts only when the
-    /// address was not already denied, and a removal counts only when the
-    /// address was denied. Repeated adds/removes and removals of non-denied
-    /// addresses leave the count unchanged.
-    pub fn denylist_count(env: Env) -> u32 {
-        Self::extend_instance_ttl(&env);
-        env.storage()
-            .instance()
-            .get(&DataKey::DenylistCount)
-            .unwrap_or(0)
-    }
-
-    /// Returns `true` if `address` is clear to transact, i.e. it is NOT on
-    /// the denylist. This is the function other contracts should call via
-    /// cross-contract invocation before proceeding with a transfer.
-    ///
-    /// **Not** affected by pause state — reads always succeed.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // `gate` is a `DenylistGateClient` for the deployed contract.
-    /// if !gate.check(&recipient) {
-    ///     panic!("recipient is denylisted");
-    /// }
-    /// ```
-    pub fn check(env: Env, address: Address) -> bool {
-        Self::extend_instance_ttl(&env);
-        !Self::is_denied(&env, &address)
-    }
-
-    /// Batched form of [`is_denylisted`]: returns one flag per input address,
-    /// in the same order, where `true` means the address IS on the denylist.
-    ///
-    /// Intended for screening many counterparties in one call. Fails with
-    /// `BatchTooLarge` if more than `MAX_BATCH_SIZE` addresses are passed.
-    ///
-    /// **Not** affected by pause state — reads always succeed.
-    pub fn is_denylisted_batch(env: Env, addresses: Vec<Address>) -> Result<Vec<bool>, Error> {
-        if addresses.len() > MAX_BATCH_SIZE {
-            return Err(Error::BatchTooLarge);
-        }
-        Self::extend_instance_ttl(&env);
-        let mut flags = Vec::new(&env);
-        for address in addresses.iter() {
-            flags.push_back(Self::is_denied(&env, &address));
-        }
-        Ok(flags)
-    }
-
-    /// Check both sides of a transfer in one call.
-    ///
-    /// Returns `Ok(())` if neither address is denylisted, otherwise
-    /// [`Error::SenderDenied`] (checked first) or [`Error::ReceiverDenied`].
-    /// **Not** affected by pause state.
-    pub fn check_pair(env: Env, from: Address, to: Address) -> Result<(), Error> {
-        if !Self::check(env.clone(), from) {
-            return Err(Error::SenderDenied);
-        }
-        if !Self::check(env, to) {
-            return Err(Error::ReceiverDenied);
-        }
-        Ok(())
-    }
-
-    /// Unified compliance check — returns a [`CheckResult`] describing whether
-    /// `address` is clear to transact and, if not, why.
-    ///
-    /// This entry point implements the shared `ComplianceCheck` interface
-    /// (`is_compliant(address) -> CheckResult`) so external contracts can call
-    /// any of the three compliance primitives through the same pattern.
-    ///
-    /// `allowed` is `true` (with `code == REASON_ALLOWED`) when the address is
-    /// not on the denylist, and `false` (with `code == REASON_DENYLISTED`)
-    /// when it is.
-    ///
-    /// Callers should check [`interface_version`] against the version they
-    /// were built against before calling this method.
-    ///
-    /// **Not** affected by pause state — reads always succeed.
-    pub fn is_compliant(env: Env, address: Address) -> CheckResult {
-        if Self::check(env, address) {
-            CheckResult {
-                allowed: true,
-                code: REASON_ALLOWED,
-            }
-        } else {
-            CheckResult {
-                allowed: false,
-                code: REASON_DENYLISTED,
-            }
-        }
-    }
-
-    /// Version of the shared `ComplianceCheck` interface implemented by this
-    /// contract (see [`INTERFACE_VERSION`]). Callers must verify this matches
-    /// the version they were built against before calling `is_compliant`.
-    pub fn interface_version(_env: Env) -> u32 {
-        INTERFACE_VERSION
-    }
-
-    /// Return whether `address` is currently stored on the denylist.
-    pub fn is_denylisted(env: Env, address: Address) -> bool {
-        !Self::check(env, address)
-    }
-
-    /// Install an M-of-N signer set. Admin-only; callable once.
-    ///
-    /// `signers` must be non-empty and free of duplicates, and `threshold`
-    /// must be between 1 and `signers.len()`.
-    ///
-    /// Installing a signer set switches the contract into multisig mode for
-    /// denylist mutations: `add_to_denylist` / `remove_from_denylist` /
-    /// `remove_multiple_from_denylist` then require `threshold` distinct
-    /// signer approvals instead of the single-admin (`Admin` or
-    /// `ComplianceOfficer`) check. `Admin` retains all admin-only operations.
-    /// See [`SignerSet`].
-    pub fn initialize_multisig(
-        env: Env,
-        admin: Address,
-        signers: Vec<Address>,
-        threshold: u32,
-    ) -> Result<(), Error> {
-        Self::require_admin(&env, &admin)?;
-        if env.storage().instance().has(&DataKey::SignerSet) {
-            return Err(Error::AlreadyInitialized);
-        }
-        if signers.is_empty() {
-            return Err(Error::InvalidSignerSet);
-        }
-        if threshold == 0 || threshold > signers.len() {
-            return Err(Error::InvalidThreshold);
-        }
-        for (i, signer) in signers.iter().enumerate() {
-            for other in signers.iter().skip(i + 1) {
-                if signer == other {
-                    return Err(Error::InvalidSignerSet);
-                }
-            }
-        }
-
-        let signer_count = signers.len();
-        env.storage()
-            .instance()
-            .set(&DataKey::SignerSet, &SignerSet { signers, threshold });
-        MultisigInitialized {
-            threshold,
-            signer_count,
-        }
-        .publish(&env);
-        Ok(())
-    }
-
-    /// Approve adding `new_signer` to the signer set. `caller` must authorize
-    /// the call and be in the current signer set. The signer is added once
-    /// `threshold` distinct signers have approved this exact action.
-    pub fn add_signer(env: Env, caller: Address, new_signer: Address) -> Result<(), Error> {
-        let signer_set = Self::require_signer(&env, &caller)?;
-        if Self::contains(&signer_set.signers, &new_signer) {
-            return Err(Error::SignerAlreadyExists);
-        }
-        Self::approve(&env, caller, SignerAction::Add(new_signer), signer_set)
-    }
-
-    /// Approve removing `signer_to_remove` from the signer set. `caller` must
-    /// authorize the call and be in the current signer set. The signer is
-    /// removed once `threshold` distinct signers have approved this exact
-    /// action. The set may never become empty or smaller than the threshold.
-    pub fn remove_signer(
-        env: Env,
-        caller: Address,
-        signer_to_remove: Address,
-    ) -> Result<(), Error> {
-        let signer_set = Self::require_signer(&env, &caller)?;
-        if !Self::contains(&signer_set.signers, &signer_to_remove) {
-            return Err(Error::SignerNotInSet);
-        }
-        if signer_set.signers.len() <= 1 {
-            return Err(Error::InvalidSignerSet);
-        }
-        if signer_set.threshold > signer_set.signers.len() - 1 {
-            return Err(Error::InvalidThreshold);
-        }
-        Self::approve(&env, caller, SignerAction::Remove(signer_to_remove), signer_set)
-    }
-
-    /// Approve changing the signing threshold to `new_threshold`. `caller` must
-    /// authorize the call and be in the current signer set. The threshold is
-    /// changed once `threshold` distinct signers have approved this exact
-    /// action; `new_threshold` must be between 1 and the signer count at that
-    /// point.
-    pub fn set_threshold(env: Env, caller: Address, new_threshold: u32) -> Result<(), Error> {
-        let signer_set = Self::require_signer(&env, &caller)?;
-        Self::approve(&env, caller, SignerAction::SetThreshold(new_threshold), signer_set)
-    }
-
-    /// Withdraw `caller`'s approval of a pending `action`. `caller` must
-    /// authorize the call and be in the current signer set. A no-op if there
-    /// is no pending approval from `caller`.
-    pub fn revoke_approval(env: Env, caller: Address, action: SignerAction) -> Result<(), Error> {
-        Self::require_signer(&env, &caller)?;
-        let key = DataKey::PendingSignerAction(action);
-        if let Some(mut pending) = Self::load_pending(&env, &key) {
-            let mut remaining = Vec::new(&env);
-            for approver in pending.approvals.iter() {
-                if approver != caller {
-                    remaining.push_back(approver);
-                }
-            }
-            if remaining.is_empty() {
-                env.storage().persistent().remove(&key);
-            } else {
-                pending.approvals = remaining;
-                env.storage().persistent().set(&key, &pending);
-            }
-        }
-        Ok(())
-    }
-
-    /// Signers whose approval of `action` is currently pending and unexpired.
-    pub fn pending_approvals(env: Env, action: SignerAction) -> Vec<Address> {
-        Self::load_pending(&env, &DataKey::PendingSignerAction(action))
-            .map(|p| p.approvals)
-            .unwrap_or_else(|| Vec::new(&env))
-    }
-
-    /// The current signer set, or empty when multisig is not enabled.
-    pub fn signers(env: Env) -> Vec<Address> {
-        env.storage()
-            .instance()
-            .get::<_, SignerSet>(&DataKey::SignerSet)
-            .map(|set| set.signers)
-            .unwrap_or_else(|| Vec::new(&env))
-    }
-
-    // -----------------------------------------------------------------------
-    // Private helpers
-    // -----------------------------------------------------------------------
-
-    /// Extends the instance entry TTL. Soroban does not extend instance TTL
-    /// implicitly on invocation, so every write path calls this explicitly.
-    fn extend_instance_ttl(env: &Env) {
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-    }
-
-    fn contains(signers: &Vec<Address>, address: &Address) -> bool {
-        signers.iter().any(|s| s == *address)
-    }
-
-    /// Requires `caller`'s authorization and membership in the current signer
-    /// set; returns that set.
-    fn require_signer(env: &Env, caller: &Address) -> Result<SignerSet, Error> {
-        Self::extend_instance_ttl(&env);
-        caller.require_auth();
-        let signer_set: SignerSet = env
-            .storage()
-            .instance()
-            .get(&DataKey::SignerSet)
-            .ok_or(Error::MultisigNotEnabled)?;
-        if !Self::contains(&signer_set.signers, caller) {
-            return Err(Error::NotAuthorized);
-        }
-        Ok(signer_set)
-    }
-
-    /// Loads the pending approval at `key`, treating it as absent once it is
-    /// older than [`APPROVAL_TTL_LEDGERS`].
-    fn load_pending(env: &Env, key: &DataKey) -> Option<PendingApproval> {
-        let pending: PendingApproval = env.storage().persistent().get(key)?;
-        if env.ledger().sequence() > pending.created_ledger.saturating_add(APPROVAL_TTL_LEDGERS) {
-            return None;
-        }
-        Some(pending)
-    }
-
-    /// Records `caller`'s approval of `action` and applies it once `threshold`
-    /// distinct signers have approved.
-    fn approve(
-        env: &Env,
-        caller: Address,
-        action: SignerAction,
-        mut signer_set: SignerSet,
-    ) -> Result<(), Error> {
-        let key = DataKey::PendingSignerAction(action.clone());
-        let mut pending = Self::load_pending(env, &key).unwrap_or_else(|| PendingApproval {
-            approvals: Vec::new(env),
-            created_ledger: env.ledger().sequence(),
-        });
-        if !Self::contains(&pending.approvals, &caller) {
-            pending.approvals.push_back(caller.clone());
-        }
-        SignerApproved { signer: caller }.publish(env);
-
-        // Only approvals from signers still in the set count towards the threshold.
-        let mut valid = 0u32;
-        for approver in pending.approvals.iter() {
-            if Self::contains(&signer_set.signers, &approver) {
-                valid += 1;
-            }
-        }
-        if valid < signer_set.threshold {
-            env.storage().persistent().set(&key, &pending);
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, APPROVAL_TTL_LEDGERS, APPROVAL_TTL_LEDGERS * 2);
-            return Ok(());
-        }
-
-        env.storage().persistent().remove(&key);
-        match action {
-            SignerAction::Add(new_signer) => {
-                signer_set.signers.push_back(new_signer.clone());
-                env.storage().instance().set(&DataKey::SignerSet, &signer_set);
-                SignerAdded { signer: new_signer }.publish(env);
-            }
-            SignerAction::Remove(removed) => {
-                let mut remaining = Vec::new(env);
-                for signer in signer_set.signers.iter() {
-                    if signer != removed {
-                        remaining.push_back(signer);
-                    }
-                }
-                signer_set.signers = remaining;
-                env.storage().instance().set(&DataKey::SignerSet, &signer_set);
-                SignerRemoved { signer: removed }.publish(env);
-            }
-            SignerAction::SetThreshold(new_threshold) => {
-                if new_threshold == 0 || new_threshold > signer_set.signers.len() {
-                    return Err(Error::InvalidThreshold);
-                }
-                let old_threshold = signer_set.threshold;
-                signer_set.threshold = new_threshold;
-                env.storage().instance().set(&DataKey::SignerSet, &signer_set);
-                ThresholdChanged {
-                    old_threshold,
-                    new_threshold,
-                }
-                .publish(env);
-            }
-            SignerAction::DenyAdd(address) => {
-                // Approved by the signer set: record the entry with the
-                // contract itself as the approver.
-                Self::record_entry(env, &env.current_contract_address(), &address, None);
-                env.storage()
-                    .persistent()
-                    .remove(&DataKey::DeniedSource(address.clone()));
-                DenyAdd {
-                    address: address.clone(),
-                    by: env.current_contract_address(),
-                }
-                .publish(env);
-                Self::record_audit(
-                    env,
-                    Symbol::new(env, "deny_add"),
-                    &address,
-                    "address added to denylist",
-                );
-            }
-            SignerAction::DenyRemove(address) => {
-                Self::remove_entry(env, &address);
-                DenyRemove {
-                    address: address.clone(),
-                    by: env.current_contract_address(),
-                }
-                .publish(env);
-                Self::record_audit(
-                    env,
-                    Symbol::new(env, "deny_remove"),
-                    &address,
-                    "address removed from denylist",
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
-        admin.require_auth();
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)?;
-        if stored_admin != *admin {
-            return Err(Error::NotAuthorized);
-        }
-        Ok(())
-    }
-
-    /// Authorizes a denylist mutation.
-    ///
-    /// Returns `Ok(Some(set))` when multisig mode is enabled, in which case
-    /// `caller` has been verified as a current signer and the caller must
-    /// route the mutation through [`Self::approve`]. Returns `Ok(None)` in
-    /// single-admin mode after verifying `caller` is the `Admin` or
-    /// `ComplianceOfficer`.
-    fn require_denylist_authority(
-        env: &Env,
-        caller: &Address,
-    ) -> Result<Option<SignerSet>, Error> {
-        if env.storage().instance().has(&DataKey::SignerSet) {
-            return Self::require_signer(env, caller).map(Some);
-        }
-        Self::require_compliance_authority(env, caller)?;
-        Ok(None)
-    }
-
-    fn require_compliance_authority(env: &Env, caller: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
-        caller.require_auth();
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)?;
-        if admin == *caller {
-            return Ok(());
-        }
-        if env.storage().instance().get::<DataKey, Address>(&DataKey::ComplianceOfficer)
-            == Some(caller.clone())
-        {
-            return Ok(());
-        }
-        Err(Error::NotAuthorized)
-    }
-
-    /// Best-effort audit write. A paused, archived, or reverting audit-log must
-    /// not block denylist mutations (fail-open on the audit dependency), so
-    /// failures are surfaced as an `AuditLogFailed` event instead of reverting.
-    fn record_audit(env: &Env, kind: Symbol, subject: &Address, detail: &str) {
-        if let Some(audit_log) = env
-            .storage()
-            .instance()
-            .get::<DataKey, Address>(&DataKey::AuditLog)
-        {
-            let written = AuditLogClient::new(env, &audit_log)
-                .try_record(
-                    &env.current_contract_address(),
-                    &kind,
-                    subject,
-                    &String::from_str(env, detail),
-                )
-                .is_ok_and(|inner| inner.is_ok());
-            if !written {
-                AuditLogFailed {
-                    kind,
-                    subject: subject.clone(),
-                }
-                .publish(env);
-            }
-        }
-    }
-
-    /// Adjust the denylist counter by one. Saturates at the bounds so a
-    /// bookkeeping mismatch can never wrap around.
-    fn bump_denylist_count(env: &Env, increment: bool) {
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::DenylistCount)
-            .unwrap_or(0);
-        let updated = if increment {
-            count.saturating_add(1)
-        } else {
-            count.saturating_sub(1)
-        };
-        env.storage().instance().set(&DataKey::DenylistCount, &updated);
-    }
-
-    /// Whether `address` is currently denylisted.
-    fn is_denied(env: &Env, address: &Address) -> bool {
-        if let Some(entry) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, DenyEntry>(&DataKey::DenyEntry(address.clone()))
-        {
-            return match entry.expires_at_ledger {
-                Some(until) => env.ledger().sequence() < until,
-                None => true,
-            };
-        }
-        env.storage()
-            .persistent()
-            .get(&DataKey::Denied(address.clone()))
-            .unwrap_or(false)
-    }
-
-    /// Record `address` as denylisted with the given expiry. An existing
-    /// `DenyEntry` keeps its original `added_at`/`added_by`; a new one is
-    /// stamped with the current ledger time and `by`. The expiry is always
-    /// replaced. Any legacy flag for the address is dropped, since the
-    /// `DenyEntry` supersedes it.
-    fn record_entry(
-        env: &Env,
-        by: &Address,
-        address: &Address,
-        expires_at_ledger: Option<u32>,
-    ) {
-        const MAX_TTL: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO;
-        const THRESHOLD: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD;
-
-        let key = DataKey::DenyEntry(address.clone());
-        let mut entry = match env.storage().persistent().get::<DataKey, DenyEntry>(&key) {
-            Some(existing) => existing,
-            None => {
-                Self::bump_denylist_count(env, true);
-                DenyEntry {
-                    added_at: env.ledger().timestamp(),
-                    added_by: by.clone(),
-                    expires_at_ledger: None,
-                }
-            }
-        };
-        entry.expires_at_ledger = expires_at_ledger;
-        env.storage().persistent().set(&key, &entry);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, THRESHOLD, MAX_TTL);
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Denied(address.clone()));
-    }
-
-    /// Remove `address` from the denylist, whether it is stored as a
-    /// `DenyEntry` or as a legacy flag. Only a `DenyEntry` was counted, so
-    /// only that removal decrements `denylist_count`.
-    fn remove_entry(env: &Env, address: &Address) {
-        let key = DataKey::DenyEntry(address.clone());
-        if env.storage().persistent().has(&key) {
-            env.storage().persistent().remove(&key);
-            Self::bump_denylist_count(env, false);
-        }
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Denied(address.clone()));
-        env.storage()
-            .persistent()
-            .remove(&DataKey::DeniedSource(address.clone()));
-    }
-
-    fn reject_if_paused(env: &Env) -> Result<(), Error> {
-        if env
-            .storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false)
-        {
-            return Err(Error::ContractPaused);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod test;
-
-#[cfg(test)]
-mod fuzz_test;

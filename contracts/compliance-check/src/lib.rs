@@ -91,11 +91,13 @@ pub struct CheckResult {
 
 impl CheckResult {
     /// Construct an allowed result with [`CODE_ALLOWED`].
+    #[must_use]
     pub const fn allowed() -> Self {
         Self { allowed: true, code: CODE_ALLOWED }
     }
 
     /// Construct a denied result with the given reason `code`.
+    #[must_use]
     pub const fn denied(code: u32) -> Self {
         Self { allowed: false, code }
     }
@@ -125,10 +127,12 @@ pub trait ComplianceCheck {
     ///
     /// Callers should compare this against [`INTERFACE_VERSION`] (or their
     /// supported range) before calling [`is_compliant`](Self::is_compliant).
+    #[must_use]
     fn interface_version(env: &Env) -> u32;
 
     /// Returns a [`CheckResult`] describing whether `address` passes this
     /// compliance check and, if not, why.
+    #[must_use]
     fn is_compliant(env: &Env, address: Address) -> CheckResult;
 }
 

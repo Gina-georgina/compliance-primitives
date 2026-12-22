@@ -24,8 +24,15 @@
 //!   `set_circuit_breaker` to manage the policy. Every mutation requires the
 //!   stored admin's auth.
 //! - **Off-chain tooling and auditors** call the read-only views
-//!   (`get_checks`, `get_op`, `get_policy`, `circuit_breaker`) and consume
+//!   (`get_checks`, `get_op`, `get_policy`, `get_circuit_breaker`) and consume
 //!   the `PolicyResult` event stream to reconstruct every decision.
+//!
+//! ## View function naming
+//!
+//! Read-only accessors follow the `get_*` convention (see `CONTRIBUTING.md`):
+//! `get_admin`, `get_check`, `get_checks`, `get_op`, `get_policy`,
+//! `get_policy_version`, `get_circuit_breaker`. Predicate-style views that
+//! answer a yes/no question keep the `is_*` prefix (`is_paused`).
 //!
 //! ## How it composes with the other contracts
 //!
@@ -798,7 +805,7 @@ impl PolicyEngine {
     }
 
     /// Returns the currently registered `circuit-breaker` address, if any.
-    pub fn circuit_breaker(env: Env) -> Option<Address> {
+    pub fn get_circuit_breaker(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::CircuitBreaker)
     }
 
@@ -814,7 +821,7 @@ impl PolicyEngine {
         let state = UpgradeState {
             new_wasm,
             activated_at: u64::from(env.ledger().sequence())
-                .saturating_add(delay_ledgers as u64),
+                .saturating_add(u64::from(delay_ledgers)),
         };
         env.storage().instance().set(&DataKey::PendingUpgrade, &state);
         Self::extend_instance_ttl(&env);
@@ -960,8 +967,8 @@ impl PolicyEngine {
         if i >= len || j >= len {
             return Err(Error::IndexOutOfBounds);
         }
-        let check_i = policy.checks.get(i).unwrap();
-        let check_j = policy.checks.get(j).unwrap();
+        let check_i = policy.checks.get(i).ok_or(Error::IndexOutOfBounds)?;
+        let check_j = policy.checks.get(j).ok_or(Error::IndexOutOfBounds)?;
         policy.checks.set(i, check_j);
         policy.checks.set(j, check_i);
         policy.policy_version = policy.policy_version.saturating_add(1);
@@ -1142,7 +1149,7 @@ impl PolicyEngine {
         let mut all_pass = true;
         let mut any_pass = false;
         for i in 0..checks.len() {
-            let check = checks.get(i).unwrap();
+            let check = checks.get(i).ok_or(Error::CheckIndexOutOfRange)?;
             Self::verify_check_interface(&env, &check)?;
             let from_passed = Self::run_check(&env, &check, &from).allowed;
             let to_passed = Self::run_check(&env, &check, &to).allowed;
@@ -1189,7 +1196,7 @@ impl PolicyEngine {
         // Verify every configured check speaks the expected interface
         // version before we call any of them.
         for i in 0..checks.len() {
-            let check = checks.get(i).unwrap();
+            let check = checks.get(i).ok_or(Error::CheckIndexOutOfRange)?;
             Self::verify_check_interface(env, &check)?;
         }
 
@@ -1215,7 +1222,7 @@ impl PolicyEngine {
             CombineOp::All => {
                 let mut result = (true, None, Symbol::new(env, "OK"));
                 for i in 0..checks.len() {
-                    let check = checks.get(i).unwrap();
+                    let check = checks.get(i).ok_or(Error::CheckIndexOutOfRange)?;
                     let from_res = Self::run_check(env, &check, from);
                     let to_res = Self::run_check(env, &check, to);
                     if !from_res.allowed || !to_res.allowed {
@@ -1246,7 +1253,7 @@ impl PolicyEngine {
                     let mut any_pass = false;
                     let mut last_code = Symbol::new(env, "AllFailed");
                     for i in 0..checks.len() {
-                        let check = checks.get(i).unwrap();
+                        let check = checks.get(i).ok_or(Error::CheckIndexOutOfRange)?;
                         let from_res = Self::run_check(env, &check, from);
                         let to_res = Self::run_check(env, &check, to);
                         if from_res.allowed && to_res.allowed {
@@ -1375,7 +1382,9 @@ impl PolicyEngine {
             let ids = policies.keys();
             let end = ids.len().min(start.saturating_add(limit.min(MAX_POLICY_PAGE_SIZE)));
             for i in start..end {
-                page.push_back(ids.get(i).unwrap());
+                if let Some(id) = ids.get(i) {
+                    page.push_back(id);
+                }
             }
         }
         page

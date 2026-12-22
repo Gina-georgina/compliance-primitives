@@ -43,9 +43,13 @@
 //! `set_multiple_jurisdictions`; only the issuer may call
 //! removal, pause, and timelocked upgrade operations.
 //! `set_jurisdiction` / `get_jurisdiction` remain single-code conveniences.
-//! Use `add_jurisdiction`, `remove_jurisdiction`, and `list_jurisdictions`
+//! Use `add_jurisdiction`, `remove_jurisdiction`, and `get_jurisdictions`
 //! for the multi-code model. Any contract or off-chain client can read codes
 //! and call `is_permitted_jurisdiction(address, allowed_codes)` directly.
+//!
+//! **View naming (#987)**: read-only accessors follow the `get_*` convention
+//! (`get_issuer`, `get_jurisdictions`, `get_mode`, …). Predicates keep their
+//! `is_*` prefix (`is_permitted_jurisdiction`, `is_compliant`).
 #![no_std]
 
 #[cfg(test)]
@@ -99,7 +103,7 @@ pub const ISO_3166_1_BITMAP: [u32; 22] = [
 /// Returns `true` if `code` is an officially assigned ISO 3166-1 alpha-2
 /// code. `code` must already be two uppercase ASCII letters.
 fn is_known_country(code: [u8; 2]) -> bool {
-    let idx = (code[0] - b'A') as usize * 26 + (code[1] - b'A') as usize;
+    let idx = usize::from(code[0] - b'A') * 26 + usize::from(code[1] - b'A');
     ISO_3166_1_BITMAP[idx / 32] & (1u32 << (idx % 32)) != 0
 }
 
@@ -349,6 +353,14 @@ impl JurisdictionFlag {
             .instance()
             .get(&DataKey::Issuer)
             .ok_or(Error::NotInitialized)
+    }
+
+    /// Return whether the contract is currently paused.
+    pub fn get_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
     }
 
     /// Reassign the issuer role to `new_issuer`. Requires auth from
@@ -812,7 +824,7 @@ impl JurisdictionFlag {
     /// Return all jurisdiction codes attached to `address`.
     ///
     /// Returns an empty list once the address's `valid_until` has passed.
-    pub fn list_jurisdictions(env: Env, address: Address) -> Vec<String> {
+    pub fn get_jurisdictions(env: Env, address: Address) -> Vec<String> {
         Self::load_active_jurisdictions(&env, &address)
     }
 
@@ -1027,6 +1039,7 @@ impl JurisdictionFlag {
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
     }
+
     fn reject_if_paused(env: &Env) -> Result<(), Error> {
         if env
             .storage()
@@ -1091,6 +1104,7 @@ impl JurisdictionFlag {
         env.storage().instance().remove(&DataKey::PendingUpgrade);
         Ok(())
     }
+
     /// Strict single-address auth gate — only the address stored as `issuer`
     /// at [`initialize`] time may pass.
     ///
@@ -1113,7 +1127,7 @@ impl JurisdictionFlag {
     /// yet, or [`Error::NotAuthorized`] if `issuer` does not match the stored
     /// issuer address.
     fn require_issuer(env: &Env, issuer: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        Self::extend_instance_ttl(env);
         issuer.require_auth();
         let stored_issuer: Address = env
             .storage()
@@ -1152,7 +1166,7 @@ impl JurisdictionFlag {
     /// or [`Error::NotAuthorized`] if `caller` is neither the issuer nor the
     /// compliance officer.
     fn require_compliance_authority(env: &Env, caller: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        Self::extend_instance_ttl(env);
         caller.require_auth();
         let stored_issuer: Address = env
             .storage()
