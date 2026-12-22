@@ -364,3 +364,81 @@ fn test_caller_rejects_mismatched_interface_version() {
     assert!(!is_compatible(INTERFACE_VERSION.wrapping_add(1)));
     assert!(!is_compatible(INTERFACE_VERSION.wrapping_sub(1)));
 }
+
+// ---------------------------------------------------------------------------
+// Re-initialization matrix: a second `initialize` must fail everywhere
+// ---------------------------------------------------------------------------
+
+/// Re-calling `initialize` on `allowlist-token` must fail.
+#[test]
+#[should_panic]
+fn test_allowlist_token_rejects_reinitialization() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let new_admin = Address::generate(&env);
+    let new_token = Address::generate(&env);
+    s.allowlist.initialize(&new_admin, &new_token);
+}
+
+/// Re-calling `initialize` on `denylist-gate` must fail.
+#[test]
+#[should_panic]
+fn test_denylist_gate_rejects_reinitialization() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let new_admin = Address::generate(&env);
+    s.denylist.initialize(&new_admin);
+}
+
+/// Re-calling `initialize` on `jurisdiction-flag` must fail.
+#[test]
+#[should_panic]
+fn test_jurisdiction_flag_rejects_reinitialization() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let new_issuer = Address::generate(&env);
+    s.jurisdiction.initialize(&new_issuer);
+}
+
+// ---------------------------------------------------------------------------
+// Upgrade entry points: non-admin callers must be rejected
+// ---------------------------------------------------------------------------
+
+/// A non-admin caller must not be able to upgrade `allowlist-token`.
+#[test]
+#[should_panic]
+fn test_allowlist_token_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let attacker = Address::generate(&env);
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    s.allowlist.upgrade(&attacker, &new_wasm_hash);
+}
+
+/// A non-admin caller must not be able to upgrade `denylist-gate`.
+#[test]
+#[should_panic]
+fn test_denylist_gate_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let attacker = Address::generate(&env);
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    s.denylist.upgrade(&attacker, &new_wasm_hash);
+}
+
+/// A non-issuer caller must not be able to upgrade `jurisdiction-flag`.
+#[test]
+#[should_panic]
+fn test_jurisdiction_flag_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let s = setup(&env);
+
+    let attacker = Address::generate(&env);
+    let new_wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    s.jurisdiction.upgrade(&attacker, &new_wasm_hash);
+}

@@ -1049,6 +1049,50 @@ fn test_upgrade_rejects_non_admin() {
     assert_eq!(result, Err(Ok(Error::NotAuthorized)));
 }
 
+/// Negative test matrix (#983): every upgrade entry point must reject a
+/// non-admin caller with `NotAuthorized`, leaving the stored admin untouched.
+#[test]
+fn test_upgrade_entry_points_reject_non_admin() {
+    let env = Env::default();
+    let (_ga, _gid, _fi, _fid, admin, _agg_id, client) = setup_all(&env);
+    let impostor = Address::generate(&env);
+    let hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+
+    // `upgrade` — the only upgrade entry point on this contract.
+    assert_eq!(client.try_upgrade(&impostor, &hash), Err(Ok(Error::NotAuthorized)));
+
+    // The rejected call must not have altered admin state.
+    assert_eq!(client.get_admin(), admin);
+
+    // A second impostor attempt is still rejected (no state was mutated).
+    let impostor2 = Address::generate(&env);
+    assert_eq!(client.try_upgrade(&impostor2, &hash), Err(Ok(Error::NotAuthorized)));
+    assert_eq!(client.get_admin(), admin);
+}
+
+/// Negative test matrix (#985): re-calling `initialize` must fail with
+/// `AlreadyInitialized` and must not overwrite the existing configuration.
+#[test]
+fn test_reinitialize_fails_and_preserves_state() {
+    let env = Env::default();
+    let (_, gate_id, _, flag_id, admin, _, client) = setup_all(&env);
+
+    // Attempt to re-initialize with a different admin and no checks.
+    let other_admin = Address::generate(&env);
+    let result = client.try_initialize(&other_admin, &None, &None, &None);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+
+    // Original admin and configuration are untouched.
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.denylist_gate(), Some(gate_id));
+    assert_eq!(client.jurisdiction_flag(), Some(flag_id));
+    assert_eq!(client.get_checks_summary(), (true, true, false, false));
+
+    // A third attempt with the original admin is also rejected.
+    let result = client.try_initialize(&admin, &Some(gate_id.clone()), &Some(flag_id.clone()), &None);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+}
+
 /// Deploy from WASM, write state, upgrade to a freshly uploaded WASM hash,
 /// then confirm every piece of state survived and the contract is still
 /// callable. Requires the release WASM (`make build`); skipped otherwise.
