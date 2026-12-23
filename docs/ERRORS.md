@@ -38,6 +38,8 @@ Source: `contracts/allowlist-token/src/lib.rs`
 | 16 | `MaxBalanceExceeded` | A transfer would leave the recipient above the global or per-address maximum balance. |
 | 17 | `MaxHoldersReached` | A transfer would add a new holder beyond the configured `MaxHolders`. |
 | 18 | `UpgradeDelayTooShort` | `propose_upgrade` was called with a delay below [`MIN_UPGRADE_DELAY_LEDGERS`]. |
+| 19 | `MaxHoldersBelowCurrentCount` | `set_max_holders` was called with a cap below the current number of holders. |
+| 20 | `InvalidExpiry` | `renew_allowlist_entry` was called with a `new_until` timestamp that is not in the future. |
 
 ### audit-log
 

@@ -76,3 +76,11 @@ memory = 161406
 [circuit-breaker.is_frozen]
 cpu = 34785
 memory = 12808
+
+# batch_check at MAX_BATCH_SIZE: worst-case batch where every address is
+# checked against both denylist-gate and jurisdiction-flag. Measured by
+# `cargo test -p compliance-aggregator bench_batch_check_max_batch_size -- --nocapture`.
+# CI fails if either value regresses by more than 10%.
+[compliance-aggregator.batch_check_max_batch_size]
+cpu = 1
+memory = 1

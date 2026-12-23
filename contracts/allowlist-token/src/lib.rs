@@ -183,6 +183,27 @@ pub struct AllowRemove {
     pub by: Address,
 }
 
+/// Emitted when an admin extends the expiration of an existing allowlist entry.
+#[contractevent]
+pub struct AllowRenew {
+    #[topic]
+    pub address: Address,
+    /// Admin that authorized the renewal.
+    pub by: Address,
+    /// New expiration ledger for the entry.
+    pub new_until: u32,
+}
+
+/// Emitted when `set_max_holders` changes the holder cap. `max` is `None`
+/// when the cap is cleared (unlimited).
+#[contractevent]
+pub struct MaxHoldersSet {
+    #[topic]
+    pub admin: Address,
+    pub old_max: Option<u32>,
+    pub new_max: Option<u32>,
+}
+
 /// Emitted when an admin or compliance officer freezes `address`.
 #[contractevent]
 pub struct AddressFrozen {
@@ -400,6 +421,11 @@ pub enum Error {
     /// `propose_upgrade` was called with a delay below
     /// [`MIN_UPGRADE_DELAY_LEDGERS`].
     UpgradeDelayTooShort = 18,
+    /// `renew_allowlist_entry` was called with a `new_until` that is not in
+    /// the future, or for an address that has no allowlist entry.
+    InvalidExpiry = 19,
+    /// `set_max_holders` was called with a cap below the current holder count.
+    MaxHoldersBelowCurrentCount = 20,
 }
 
 #[contract]
@@ -511,6 +537,46 @@ impl AllowlistToken {
         }
         Self::write_allowlist_entry(&env, &address, expiration_ledger, &admin);
         AllowAdd { address, by: admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Extend the expiration of an existing allowlist entry for `address` to
+    /// `new_until` (inclusive). Admin-only.
+    ///
+    /// Unlike `add_to_allowlist`, this requires that `address` already has an
+    /// allowlist entry and leaves its provenance untouched. Returns
+    /// `Err(InvalidExpiry)` if `address` has no entry or if `new_until` is not
+    /// after the current ledger sequence. Emits `AllowRenew`.
+    ///
+    /// Returns `Err(ContractPaused)` if the contract is currently paused.
+    pub fn renew_allowlist_entry(
+        env: Env,
+        admin: Address,
+        address: Address,
+        new_until: u32,
+    ) -> Result<(), Error> {
+        Self::reject_if_paused(&env)?;
+        Self::require_admin(&env, &admin)?;
+        let key = DataKey::Allowed(address.clone());
+        if !env.storage().persistent().has(&key) {
+            return Err(Error::InvalidExpiry);
+        }
+        if new_until <= env.ledger().sequence() {
+            return Err(Error::InvalidExpiry);
+        }
+        env.storage().persistent().set(
+            &key,
+            &AllowlistEntry {
+                expiration_ledger: Some(new_until),
+            },
+        );
+        Self::extend_allowed_ttl(&env, &key);
+        AllowRenew {
+            address,
+            by: admin,
+            new_until,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -772,14 +838,28 @@ impl AllowlistToken {
     /// Once set, a `transfer` that would move tokens to an address without a
     /// balance is rejected with `MaxHoldersReached` if it would push
     /// `holder_count` above `max`. Transfers between existing holders are never
-    /// blocked by the cap. Lowering the cap below the current count does not
-    /// remove holders; it only blocks new ones until the count falls.
+    /// blocked by the cap. A cap below the current holder count is rejected
+    /// with `MaxHoldersBelowCurrentCount`.
+    ///
+    /// Emits `MaxHoldersSet { admin, old_max, new_max }`.
     pub fn set_max_holders(env: Env, admin: Address, max: Option<u32>) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
+        if let Some(cap) = max {
+            if cap < Self::read_holder_count(&env) {
+                return Err(Error::MaxHoldersBelowCurrentCount);
+            }
+        }
+        let old_max = Self::read_max_holders(&env);
         match max {
             Some(max) => env.storage().instance().set(&DataKey::MaxHolders, &max),
             None => env.storage().instance().remove(&DataKey::MaxHolders),
         }
+        MaxHoldersSet {
+            admin,
+            old_max,
+            new_max: max,
+        }
+        .publish(&env);
         Ok(())
     }
 

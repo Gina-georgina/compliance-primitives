@@ -2027,6 +2027,176 @@ fn test_set_max_holders_rejects_non_admin() {
 }
 
 #[test]
+fn test_set_max_holders_emits_event_with_old_and_new_value() {
+    let env = Env::default();
+    let (admin, _token_id, contract_id, client) = setup(&env);
+
+    client.set_max_holders(&admin, &Some(5));
+    let events = compliance_test_trace::decoded_events(&env);
+    let (id, topics, data) = events.last().unwrap();
+    assert_eq!(id, contract_id);
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "max_holders_set"), admin.clone()).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (
+                    Symbol::new(&env, "old"),
+                    Option::<u32>::None.into_val(&env),
+                ),
+                (Symbol::new(&env, "new"), Some(5u32).into_val(&env)),
+            ],
+        )
+        .into_val(&env),
+    );
+
+    client.set_max_holders(&admin, &Some(8));
+    let events = compliance_test_trace::decoded_events(&env);
+    let (id, topics, data) = events.last().unwrap();
+    assert_eq!(id, contract_id);
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "max_holders_set"), admin.clone()).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (Symbol::new(&env, "old"), Some(5u32).into_val(&env)),
+                (Symbol::new(&env, "new"), Some(8u32).into_val(&env)),
+            ],
+        )
+        .into_val(&env),
+    );
+
+    client.set_max_holders(&admin, &None);
+    let events = compliance_test_trace::decoded_events(&env);
+    let (_, topics, data) = events.last().unwrap();
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "max_holders_set"), admin).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (Symbol::new(&env, "old"), Some(8u32).into_val(&env)),
+                (
+                    Symbol::new(&env, "new"),
+                    Option::<u32>::None.into_val(&env),
+                ),
+            ],
+        )
+        .into_val(&env),
+    );
+}
+
+#[test]
+fn test_set_max_holders_rejects_cap_below_current_holder_count() {
+    let env = Env::default();
+    let (admin, token_id, _contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    client.add_to_allowlist(&admin, &alice, &None);
+    client.add_to_allowlist(&admin, &bob, &None);
+    MockTokenClient::new(&env, &token_id).mint(&alice, &1000);
+    client.transfer(&alice, &bob, &400);
+    assert_eq!(client.holder_count(), 2);
+
+    client.set_max_holders(&admin, &Some(5));
+    assert_eq!(client.get_max_holders(), Some(5));
+
+    let result = client.try_set_max_holders(&admin, &Some(1));
+    assert_eq!(result, Err(Ok(Error::MaxHoldersBelowCurrentCount)));
+    assert_eq!(client.get_max_holders(), Some(5));
+}
+
+#[test]
+fn test_renew_allowlist_entry_extends_expiry_and_emits_event() {
+    let env = Env::default();
+    let (admin, _token_id, contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &1_500);
+
+    env.ledger().set_sequence_number(1_200);
+    client.renew_allowlist_entry(&admin, &alice, &2_000);
+
+    let entry = client.get_allowlist_entry(&alice).unwrap();
+    assert_eq!(entry.expiration_ledger, Some(2_000));
+    assert!(client.is_allowed(&alice));
+
+    let events = compliance_test_trace::decoded_events(&env);
+    let (id, topics, data) = events.last().unwrap();
+    assert_eq!(id, contract_id);
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "allow_renew"), admin.clone(), alice.clone()).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (
+                    Symbol::new(&env, "old_until"),
+                    Some(1_500u32).into_val(&env),
+                ),
+                (Symbol::new(&env, "new_until"), 2_000u32.into_val(&env)),
+            ],
+        )
+        .into_val(&env),
+    );
+}
+
+#[test]
+fn test_renew_allowlist_entry_rejects_past_or_current_timestamp() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &1_500);
+
+    env.ledger().set_sequence_number(1_200);
+    assert_eq!(
+        client.try_renew_allowlist_entry(&admin, &alice, &1_199),
+        Err(Ok(Error::InvalidInput))
+    );
+    assert_eq!(
+        client.try_renew_allowlist_entry(&admin, &alice, &1_200),
+        Err(Ok(Error::InvalidInput))
+    );
+    assert_eq!(
+        client.get_allowlist_entry(&alice).unwrap().expiration_ledger,
+        Some(1_500)
+    );
+}
+
+#[test]
+fn test_renew_allowlist_entry_rejects_missing_entry() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+    let alice = Address::generate(&env);
+
+    assert_eq!(
+        client.try_renew_allowlist_entry(&admin, &alice, &2_000),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert!(client.get_allowlist_entry(&alice).is_none());
+}
+
+#[test]
 fn test_remove_multiple_skips_absent_addresses_without_events() {
     let env = Env::default();
     let (admin, _token_id, contract_id, client) = setup(&env);
