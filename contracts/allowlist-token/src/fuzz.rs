@@ -60,6 +60,7 @@
 extern crate std;
 
 use super::*;
+use crate::{AllowlistToken, AllowlistTokenClient, Error};
 use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::{contract, contractimpl, Env, Symbol};
 
