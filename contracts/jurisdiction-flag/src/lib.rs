@@ -38,6 +38,12 @@
 //! change for an address within `cooldown` ledgers of its previous change is
 //! rejected with `Error::JurisdictionCooldownActive`. Removals are exempt.
 //!
+//! **Groups**: the issuer can define named jurisdiction groups (e.g. `EU`)
+//! with `set_group`; a group name may then be passed in `allowed_codes` to
+//! `is_permitted_jurisdiction`. `get_group(name)` returns a group's members
+//! and `list_groups()` enumerates every defined group name (bounded by
+//! [`MAX_GROUPS`]).
+//!
 //! **Callers**: the configured issuer or compliance officer may call
 //! `set_jurisdiction`, `set_jurisdiction_until`, `add_jurisdiction`, and
 //! `set_multiple_jurisdictions`; only the issuer may call
@@ -135,6 +141,9 @@ pub const MAX_CODES_PER_ADDRESS: u32 = 8;
 pub const MAX_GROUP_CODES: u32 = 64;
 /// Maximum length in bytes of a jurisdiction group name.
 pub const MAX_GROUP_NAME_LEN: u32 = 32;
+/// Maximum number of named jurisdiction groups that can be defined at once.
+/// Bounds the size of the group-name index returned by `list_groups`.
+pub const MAX_GROUPS: u32 = 64;
 
 /// Minimum delay for a WASM upgrade proposal (~1 day at 5 seconds per ledger).
 pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
@@ -164,6 +173,8 @@ enum DataKey {
     LastChange(Address),
     /// Named jurisdiction group (e.g. `EU`) -> member codes. Persistent storage.
     Group(String),
+    /// Index of all defined group names, in creation order. Persistent storage.
+    GroupNames,
     /// Contract-level [`JurisdictionMode`]. Instance storage; absent = allow-list.
     Mode,
 }
@@ -924,6 +935,10 @@ impl JurisdictionFlag {
     /// Issuer-only. `codes` must be non-empty valid alpha-2 codes, at most
     /// [`MAX_GROUP_CODES`]. Group names may then be passed to
     /// [`is_permitted_jurisdiction`](Self::is_permitted_jurisdiction).
+    ///
+    /// At most [`MAX_GROUPS`] distinct group names may exist at once; defining
+    /// a new name beyond that limit returns [`Error::TooManyCodes`]. Replacing
+    /// an existing group does not consume a new slot.
     pub fn set_group(
         env: Env,
         issuer: Address,
@@ -942,6 +957,15 @@ impl JurisdictionFlag {
             Self::validate_jurisdiction_code(&code)?;
         }
         let key = DataKey::Group(name.clone());
+        let is_new = !env.storage().persistent().has(&key);
+        if is_new {
+            let mut names = Self::load_group_names(&env);
+            if names.len() >= MAX_GROUPS {
+                return Err(Error::TooManyCodes);
+            }
+            names.push_back(name.clone());
+            Self::store_group_names(&env, &names);
+        }
         env.storage().persistent().set(&key, &codes);
         env.storage()
             .persistent()
@@ -953,6 +977,16 @@ impl JurisdictionFlag {
     /// Return the member codes of group `name`, if defined.
     pub fn get_group(env: Env, name: String) -> Option<Vec<String>> {
         env.storage().persistent().get(&DataKey::Group(name))
+    }
+
+    /// Return the names of all defined jurisdiction groups, in the order they
+    /// were first created.
+    ///
+    /// Read-only and callable by anyone (no auth). The result is bounded by
+    /// [`MAX_GROUPS`], so a single call always fits within Soroban read
+    /// limits. Use [`get_group`](Self::get_group) to fetch a group's members.
+    pub fn list_groups(env: Env) -> Vec<String> {
+        Self::load_group_names(&env)
     }
 
     /// Set the contract-level [`JurisdictionMode`]. Issuer-only.
@@ -1257,6 +1291,29 @@ impl JurisdictionFlag {
         env.storage()
             .persistent()
             .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Load the index of defined group names, extending its TTL if present.
+    fn load_group_names(env: &Env) -> Vec<String> {
+        let key = DataKey::GroupNames;
+        match env.storage().persistent().get::<_, Vec<String>>(&key) {
+            Some(names) => {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+                names
+            }
+            None => Vec::new(env),
+        }
+    }
+
+    /// Persist the index of defined group names.
+    fn store_group_names(env: &Env, names: &Vec<String>) {
+        let key = DataKey::GroupNames;
+        env.storage().persistent().set(&key, names);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
     }
 
     /// Like `load_jurisdictions`, but returns no codes (and publishes
