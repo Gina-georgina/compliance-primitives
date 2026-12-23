@@ -1498,6 +1498,46 @@ fn test_clawback_requires_freeze_when_enabled() {
 }
 
 #[test]
+fn test_clawback_respects_requires_freeze_matrix() {
+    for requires_freeze in [false, true] {
+        for frozen in [false, true] {
+            let env = Env::default();
+            let (admin, token_id, _contract_id, client) = setup(&env);
+            let alice = Address::generate(&env);
+
+            client.set_clawback_requires_freeze(&admin, &requires_freeze);
+            assert_eq!(client.get_clawback_requires_freeze(), requires_freeze);
+
+            if frozen {
+                client.freeze(&admin, &alice);
+                assert!(client.is_frozen(&alice));
+            }
+
+            let token = MockTokenClient::new(&env, &token_id);
+            if requires_freeze && !frozen {
+                assert_eq!(
+                    client.try_clawback(&admin, &alice, &25),
+                    Err(Ok(Error::ClawbackRequiresFreeze)),
+                    "unfrozen clawback must be rejected when requires_freeze is on"
+                );
+                assert_eq!(
+                    token.last_clawback(),
+                    None,
+                    "rejected clawback must not forward to the underlying token"
+                );
+            } else {
+                client.clawback(&admin, &alice, &25);
+                assert_eq!(
+                    token.last_clawback(),
+                    Some((alice.clone(), 25)),
+                    "clawback should succeed (requires_freeze={requires_freeze}, frozen={frozen})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn test_set_clawback_requires_freeze_rejects_non_admin() {
     let env = Env::default();
     let (_admin, _token_id, _contract_id, client) = setup(&env);
