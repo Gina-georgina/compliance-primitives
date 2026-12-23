@@ -253,6 +253,9 @@ pub enum SignerAction {
     DenyAdd(Address),
     /// Remove `address` from the denylist (multisig mode only).
     DenyRemove(Address),
+    /// Extend the expiry of `address`'s denylist entry to `new_until`
+    /// (multisig mode only).
+    DenyRenew(Address, u32),
 }
 
 #[contractclient(name = "AuditLogClient")]
@@ -296,6 +299,17 @@ pub struct DenyRemove {
     #[topic]
     pub address: Address,
     /// Admin or compliance officer that authorized the change.
+    pub by: Address,
+}
+
+/// Emitted when a time-limited denylist entry's expiry is extended in place.
+#[contractevent]
+pub struct DenyRenew {
+    #[topic]
+    pub address: Address,
+    /// New ledger sequence at which the entry stops applying.
+    pub new_until: u32,
+    /// Admin, compliance officer, or contract that authorized the change.
     pub by: Address,
 }
 
@@ -453,6 +467,9 @@ pub enum Error {
     /// The caller is not a current signer, or multisig mode is required for
     /// this operation but has not been enabled.
     SignerApprovalRequired = 19,
+    /// `renew_denylist_entry`: the address has no active (non-expired)
+    /// denylist entry to renew.
+    NotDenylisted = 20,
 }
 
 // ---------------------------------------------------------------------------
@@ -811,6 +828,84 @@ impl DenylistGate {
         until_ledger: u32,
     ) -> Result<(), Error> {
         Self::deny(&env, &admin, &address, Some(until_ledger), None)
+    }
+
+    /// Extend the expiry of an existing time-limited denylist entry in place.
+    ///
+    /// **Single-admin mode**: `admin` must be the `Admin` or the
+    /// `ComplianceOfficer`. **Multisig mode**: `admin` must be a current signer
+    /// and `threshold` distinct signers must approve the renewal before it
+    /// takes effect.
+    ///
+    /// The address must already have an active, non-expired denylist entry
+    /// (`NotDenylisted` otherwise), and `new_until` must be in the future
+    /// (`InvalidExpiry`) and strictly later than the entry's current expiry
+    /// (`InvalidExpiry` if it would shorten or leave the expiry unchanged).
+    /// The entry's `added_at`, `added_by`, source tag, and `denylist_count`
+    /// contribution are preserved.
+    pub fn renew_denylist_entry(
+        env: Env,
+        admin: Address,
+        address: Address,
+        new_until: u32,
+    ) -> Result<(), Error> {
+        Self::reject_if_paused(&env)?;
+        if let Some(signer_set) = Self::require_denylist_authority(&env, &admin)? {
+            return Self::approve(
+                &env,
+                admin,
+                SignerAction::DenyRenew(address, new_until),
+                signer_set,
+            );
+        }
+        Self::renew_entry(&env, &admin, &address, new_until)
+    }
+
+    /// Shared body of the renew entry point: validates and applies the new
+    /// expiry, emits [`DenyRenew`], and records an audit entry.
+    fn renew_entry(
+        env: &Env,
+        by: &Address,
+        address: &Address,
+        new_until: u32,
+    ) -> Result<(), Error> {
+        const MAX_TTL: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO;
+        const THRESHOLD: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD;
+
+        let current_ledger = env.ledger().sequence();
+        let key = DataKey::DenyEntry(address.clone());
+        let mut entry: DenyEntry = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotDenylisted)?;
+        let current_until = match entry.expires_at_ledger {
+            Some(until) if current_ledger < until => until,
+            _ => return Err(Error::NotDenylisted),
+        };
+        if new_until <= current_ledger || new_until <= current_until {
+            return Err(Error::InvalidExpiry);
+        }
+
+        entry.expires_at_ledger = Some(new_until);
+        env.storage().persistent().set(&key, &entry);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, THRESHOLD, MAX_TTL);
+
+        DenyRenew {
+            address: address.clone(),
+            new_until,
+            by: by.clone(),
+        }
+        .publish(env);
+        Self::record_audit(
+            env,
+            Symbol::new(env, "deny_renew"),
+            address,
+            "denylist entry renewed",
+        );
+        Ok(())
     }
 
     /// Shared body of the add entry points.
@@ -1304,6 +1399,9 @@ impl DenylistGate {
                     &address,
                     "address removed from denylist",
                 );
+            }
+            SignerAction::DenyRenew(address, new_until) => {
+                Self::renew_entry(env, &env.current_contract_address(), &address, new_until)?;
             }
         }
         Ok(())

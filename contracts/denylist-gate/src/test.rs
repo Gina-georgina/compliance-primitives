@@ -1255,3 +1255,135 @@ fn entries_record_source_list() {
     client.add_to_denylist(&admin, &tagged);
     assert_eq!(client.get_entry(&tagged).unwrap().source, None);
 }
+
+#[test]
+fn test_renew_denylist_entry_extends_expiry_and_emits_event() {
+    let env = Env::default();
+    let (admin, contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let start = env.ledger().sequence();
+    let until = start + 100;
+    let new_until = start + 500;
+
+    client.add_to_denylist_until(&admin, &alice, &until);
+    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+
+    client.renew_denylist_entry(&admin, &alice, &new_until);
+
+    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(new_until));
+    assert!(!client.check(&alice));
+
+    let events = compliance_test_trace::decoded_events(&env);
+    let (id, topics, data) = events.last().unwrap();
+    assert_eq!(id, contract_id);
+    assert_eq!(
+        topics,
+        (Symbol::new(&env, "deny_renew"), alice.clone()).into_val(&env)
+    );
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &data,
+        &Map::<Symbol, Val>::from_array(
+            &env,
+            [
+                (Symbol::new(&env, "by"), admin.to_val()),
+                (Symbol::new(&env, "until"), new_until.into_val(&env)),
+            ],
+        )
+        .into_val(&env),
+    );
+}
+
+#[test]
+fn test_renew_denylist_entry_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let alice = Address::generate(&env);
+    let start = env.ledger().sequence();
+    let until = start + 100;
+
+    client.add_to_denylist_until(&admin, &alice, &until);
+
+    let result = client.try_renew_denylist_entry(&impostor, &alice, &(until + 100));
+    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
+    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+}
+
+#[test]
+fn test_renew_denylist_entry_requires_existing_entry() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let never_added = Address::generate(&env);
+    let new_until = env.ledger().sequence() + 100;
+
+    let result = client.try_renew_denylist_entry(&admin, &never_added, &new_until);
+    assert_eq!(result, Err(Ok(Error::NotDenylisted)));
+    assert!(client.check(&never_added));
+}
+
+#[test]
+fn test_renew_denylist_entry_rejects_past_or_shortened_expiry() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let start = env.ledger().sequence();
+    let until = start + 100;
+
+    client.add_to_denylist_until(&admin, &alice, &until);
+
+    // A `new_until` in the past is rejected.
+    let past = start;
+    assert_eq!(
+        client.try_renew_denylist_entry(&admin, &alice, &past),
+        Err(Ok(Error::InvalidExpiry))
+    );
+
+    // A `new_until` that shortens the existing expiry is rejected.
+    assert_eq!(
+        client.try_renew_denylist_entry(&admin, &alice, &(until - 1)),
+        Err(Ok(Error::InvalidExpiry))
+    );
+
+    // The original expiry is untouched.
+    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+}
+
+#[test]
+fn test_renew_denylist_entry_rejected_while_paused() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let start = env.ledger().sequence();
+    let until = start + 100;
+
+    client.add_to_denylist_until(&admin, &alice, &until);
+    client.pause(&admin);
+
+    let result = client.try_renew_denylist_entry(&admin, &alice, &(until + 100));
+    assert_eq!(result, Err(Ok(Error::ContractPaused)));
+    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+}
+
+#[test]
+fn test_check_enforces_expiry_boundary() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let start = env.ledger().sequence();
+    let until = start + 100;
+
+    client.add_to_denylist_until(&admin, &alice, &until);
+
+    // One ledger before expiry: still blocked.
+    env.ledger().set_sequence_number(until - 1);
+    assert!(!client.check(&alice));
+
+    // At the expiry ledger: entries are clear from `until_ledger` onwards.
+    env.ledger().set_sequence_number(until);
+    assert!(client.check(&alice));
+
+    // One ledger after expiry: no longer blocked.
+    env.ledger().set_sequence_number(until + 1);
+    assert!(client.check(&alice));
+}
