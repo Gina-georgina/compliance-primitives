@@ -139,6 +139,9 @@ enum DataKey {
     /// key, not inside `AllowlistEntry`, so existing entries keep their stored
     /// shape. Persistent storage.
     AllowedProvenance(Address),
+    /// Append-only index of allowlisted addresses, in insertion order, used by
+    /// paginated views such as `get_expiring_entries`. Persistent storage.
+    AllowlistIndex,
 }
 
 #[contracttype]
@@ -165,6 +168,25 @@ pub struct AllowlistEntryInfo {
     pub expiration_ledger: Option<u32>,
     pub added_by: Option<Address>,
     pub added_at_ledger: Option<u32>,
+}
+
+/// One entry returned by [`AllowlistToken::get_expiring_entries`]: the
+/// allowlisted address and the ledger at which its entry expires.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiringAllowlistEntry {
+    pub address: Address,
+    pub expiration_ledger: u32,
+}
+
+/// A page of entries returned by [`AllowlistToken::get_expiring_entries`].
+/// `next_cursor` is `Some(index)` when more entries remain to be scanned and
+/// `None` when the scan has reached the end.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiringEntriesPage {
+    pub entries: Vec<ExpiringAllowlistEntry>,
+    pub next_cursor: Option<u32>,
 }
 
 #[contractevent]
@@ -1074,6 +1096,76 @@ impl AllowlistToken {
             .unwrap_or(0)
     }
 
+    /// Paginated view of allowlist entries whose `expiration_ledger` falls
+    /// within the inclusive expiry window `[window_start, window_end]`.
+    ///
+    /// Intended for operators who need to know which investors' entries expire
+    /// soon so they can be renewed. Entries with no expiration
+    /// (`expiration_ledger == None`) are never returned, and entries that have
+    /// already expired are only returned if they fall inside the requested
+    /// window.
+    ///
+    /// Read-only and permissionless: no auth is required and no storage is
+    /// written. `cursor` is the zero-based index into the stored allowlist
+    /// entries at which to resume (pass `0` for the first page). At most
+    /// `limit` matching entries are returned; `next_cursor` is `Some(index)`
+    /// when more entries remain to be scanned, and `None` once the scan has
+    /// reached the end. Callers should pass the returned `next_cursor` back as
+    /// `cursor` to fetch the next page.
+    ///
+    /// Returns `Err(InvalidInput)` if `window_start > window_end` or if `limit`
+    /// is zero.
+    pub fn get_expiring_entries(
+        env: Env,
+        window_start: u32,
+        window_end: u32,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<ExpiringEntriesPage, Error> {
+        if window_start > window_end || limit == 0 {
+            return Err(Error::InvalidInput);
+        }
+        Self::extend_instance_ttl(&env);
+
+        let mut entries = Vec::new(&env);
+        let mut index: u32 = 0;
+        let mut next_cursor: Option<u32> = None;
+
+        for address in Self::stored_allowlist_addresses(&env).iter() {
+            if index < cursor {
+                index += 1;
+                continue;
+            }
+            let entry: Option<AllowlistEntry> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Allowed(address.clone()));
+            if let Some(AllowlistEntry {
+                expiration_ledger: Some(exp),
+            }) = entry
+            {
+                if exp >= window_start && exp <= window_end {
+                    if entries.len() >= limit {
+                        // More matches remain beyond this page.
+                        next_cursor = Some(index);
+                        break;
+                    }
+                    entries.push_back(ExpiringAllowlistEntry {
+                        address,
+                        expiration_ledger: exp,
+                    });
+                }
+            }
+            index += 1;
+        }
+
+        Ok(ExpiringEntriesPage {
+            entries,
+            next_cursor,
+        })
+    }
+=======
+
     /// Set or clear the global maximum balance any single address may hold.
     /// Admin-only. `None` removes the limit. Negative limits are rejected
     /// with `InvalidInput`.
@@ -1442,6 +1534,7 @@ impl AllowlistToken {
             .extend_ttl(&key, ALLOWED_TTL_THRESHOLD, ALLOWED_TTL_EXTEND_TO);
         if is_new {
             Self::adjust_allowlist_count(env, 1);
+            Self::index_allowlist_address(env, address);
         }
     }
 
@@ -1452,7 +1545,58 @@ impl AllowlistToken {
         if env.storage().persistent().has(&key) {
             env.storage().persistent().remove(&key);
             Self::adjust_allowlist_count(env, -1);
+            Self::unindex_allowlist_address(env, address);
         }
+    }
+
+    /// Appends `address` to the allowlist index if it is not already present.
+    fn index_allowlist_address(env: &Env, address: &Address) {
+        let mut index: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AllowlistIndex)
+            .unwrap_or_else(|| Vec::new(env));
+        if !index.iter().any(|a| a == *address) {
+            index.push_back(address.clone());
+            env.storage()
+                .persistent()
+                .set(&DataKey::AllowlistIndex, &index);
+            env.storage().persistent().extend_ttl(
+                &DataKey::AllowlistIndex,
+                ALLOWED_TTL_THRESHOLD,
+                ALLOWED_TTL_EXTEND_TO,
+            );
+        }
+    }
+
+    /// Removes `address` from the allowlist index, if present.
+    fn unindex_allowlist_address(env: &Env, address: &Address) {
+        let index: Vec<Address> = match env.storage().persistent().get(&DataKey::AllowlistIndex) {
+            Some(index) => index,
+            None => return,
+        };
+        let mut updated = Vec::new(env);
+        for existing in index.iter() {
+            if existing != *address {
+                updated.push_back(existing);
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::AllowlistIndex, &updated);
+        env.storage().persistent().extend_ttl(
+            &DataKey::AllowlistIndex,
+            ALLOWED_TTL_THRESHOLD,
+            ALLOWED_TTL_EXTEND_TO,
+        );
+    }
+
+    /// Returns the stored allowlist index, or an empty vector if none exists.
+    fn stored_allowlist_addresses(env: &Env) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllowlistIndex)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     fn adjust_allowlist_count(env: &Env, delta: i64) {
