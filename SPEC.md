@@ -85,6 +85,24 @@ Once `initialize()` succeeds, the admin is stored, and any second call finds the
 **Tests verifying this invariant**:
 - `contracts/denylist-gate/src/test.rs:test_add_to_denylist_fails_before_initialize` — calls `add_to_denylist()` before `initialize()`, expects `Error::NotInitialized`
 
+### 1.3.6 Read Paths: `check` vs `is_denylisted` vs `is_compliant`
+
+The contract exposes three read paths that look similar but answer different questions. Pick the one that matches what your integration actually needs to know.
+
+| Function | Purpose | Inputs | Return type | Reverts? | Typical integrator use case |
+|----------|---------|--------|-------------|----------|-----------------------------|
+| `check(address)` | Gate decision: "is this address clear to transact?" | `address: Address` | `bool` — `true` if **not** denied, `false` if denied | No — always returns a `bool` | The default choice for a transfer/entry-point gate: `if !denylist.check(&addr) { return Err(Blocked); }`. This is the function other contracts (and `compliance-aggregator`) call. |
+| `is_denylisted(address)` | Raw membership query: "is this address on the denylist?" | `address: Address` | `bool` — `true` if the address **is** denied, `false` otherwise | No — always returns a `bool` | Reporting, dashboards, admin tooling, or audit scripts that want the un-negated fact ("this address is denied"). Note the polarity is the **opposite** of `check`. |
+| `is_compliant(address)` | Assertion-style gate: "require this address to be clear, or fail" | `address: Address` | `bool` — `true` if clear; returns `Err(Error::Blocked)` (reverts) if denied | **Yes** — reverts with `Error::Blocked` when the address is denied | Callers that want the transaction to fail loudly without writing their own `if`/`return Err(...)` boilerplate, e.g. `denylist.is_compliant(&addr);` at the top of a transfer. |
+
+**Choosing between them**:
+
+- Use **`check`** when you want a plain boolean to combine with other conditions (AND/OR logic, aggregating multiple primitives, or returning your own error type). It never reverts, so it composes cleanly.
+- Use **`is_denylisted`** only when you need the un-negated membership fact for reporting or admin logic — do **not** use it as a gate without inverting the result, or you will block the wrong set of addresses.
+- Use **`is_compliant`** when you want a one-line hard gate that aborts the transaction on a denied address and you are happy with the contract's `Error::Blocked` as the failure signal.
+
+All three read the same `DataKey::Denied(address)` storage entry and therefore always agree with each other: `check(a) == !is_denylisted(a)`, and `is_compliant(a)` succeeds iff `check(a)` is `true`. None of them require admin authorization, and none of them mutate state.
+
 ### 1.4 Threat Model
 
 #### Threat 1.4.1: Compromised Admin Key
