@@ -335,6 +335,8 @@ struct Proposal {
     pub approvals: Vec<Address>,
     /// Ledger sequence at which execution timelock expires (0 if threshold not reached or no delay).
     pub eta: u32,
+    /// Optional structured action applied atomically on `execute` (#970).
+    pub action: Option<ProposalAction>,
 }
 
 #[contracttype]
@@ -432,6 +434,20 @@ pub enum Error {
     InvalidWeight = 16,
     /// Number of signers does not match number of weights.
     WeightsMismatch = 17,
+    /// The proposal payload could not be decoded as a supported proposal action.
+    InvalidProposalPayload = 18,
+}
+
+/// A structured proposal action that can be attached to a proposal and applied
+/// atomically when the proposal is executed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProposalAction {
+    /// Replace the entire signer set and threshold in one step (#970).
+    RotateSigners {
+        signers: Vec<Address>,
+        threshold: u32,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -910,6 +926,107 @@ impl MultisigAdmin {
             expiry: expiry_ledger,
             approvals: Vec::new(&env),
             eta: 0,
+            action: None,
+        };
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Proposal(proposal_id), &proposal);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextProposalId, &(proposal_id + 1));
+        let mut open = open_proposals(&env);
+        open.push_back(proposal_id);
+        env.storage().instance().set(&DataKey::OpenProposals, &open);
+        extend_instance_ttl(&env);
+
+        ProposalCreated {
+            id: proposal_id,
+            expiry: expiry_ledger,
+            payload_hash,
+            description_hash,
+        }
+        .publish(&env);
+
+        Ok(proposal_id)
+    }
+
+    /// Create a proposal that rotates the entire signer set and threshold in a
+    /// single atomic step (#970). Returns the proposal ID.
+    ///
+    /// The new signer set and threshold are validated on creation and again on
+    /// execution: the set must be non-empty, contain no duplicate addresses,
+    /// and satisfy `1 <= threshold <= signers.len()`. The proposal then goes
+    /// through the standard `approve` / `execute` flow and emits the usual
+    /// proposal events.
+    pub fn propose_rotate_signers(
+        env: Env,
+        signers: Vec<Address>,
+        threshold: u32,
+        expiry_ledger: u32,
+    ) -> Result<u64, Error> {
+        Self::validate_signer_set(&signers, threshold)?;
+        let payload = soroban_sdk::Bytes::new(&env);
+        Self::propose_action(
+            env,
+            payload,
+            expiry_ledger,
+            None,
+            ProposalAction::RotateSigners { signers, threshold },
+        )
+    }
+
+    /// Validate a candidate signer set and threshold.
+    fn validate_signer_set(signers: &Vec<Address>, threshold: u32) -> Result<(), Error> {
+        if signers.is_empty() {
+            return Err(Error::InvalidThreshold);
+        }
+        for i in 0..signers.len() {
+            let addr_i = signers.get(i).unwrap();
+            for j in (i + 1)..signers.len() {
+                if signers.get(j).unwrap() == addr_i {
+                    return Err(Error::DuplicateSigner);
+                }
+            }
+        }
+        if threshold == 0 || threshold > signers.len() {
+            return Err(Error::InvalidThreshold);
+        }
+        Ok(())
+    }
+
+    /// Internal helper: create a proposal carrying a structured action.
+    fn propose_action(
+        env: Env,
+        payload: soroban_sdk::Bytes,
+        expiry_ledger: u32,
+        description_hash: Option<BytesN<32>>,
+        action: ProposalAction,
+    ) -> Result<u64, Error> {
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
+        let current_ledger = env.ledger().sequence();
+        if expiry_ledger <= current_ledger {
+            return Err(Error::ExpiredProposal);
+        }
+
+        if !env.storage().instance().has(&DataKey::Signers) {
+            return Err(Error::NotInitialized);
+        }
+
+        let proposal_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextProposalId)
+            .unwrap_or(0);
+
+        let payload_hash: BytesN<32> = env.crypto().sha256(&payload).to_bytes();
+        let proposal = Proposal {
+            payload,
+            description_hash: description_hash.clone(),
+            expiry: expiry_ledger,
+            approvals: Vec::new(&env),
+            eta: 0,
+            action: Some(action),
         };
 
         env.storage()
@@ -1195,6 +1312,37 @@ impl MultisigAdmin {
         // Verify execution timelock delay has elapsed.
         if proposal.eta > 0 && current_ledger < proposal.eta {
             return Err(Error::TimelockNotMet);
+        }
+
+        // Apply any structured action atomically before clearing the proposal.
+        if let Some(action) = proposal.action.clone() {
+            match action {
+                ProposalAction::RotateSigners { signers, threshold } => {
+                    Self::validate_signer_set(&signers, threshold)?;
+                    let old_signers: Vec<Address> = env
+                        .storage()
+                        .instance()
+                        .get(&DataKey::Signers)
+                        .unwrap_or_else(|| Vec::new(&env));
+                    for i in 0..old_signers.len() {
+                        let old = old_signers.get(i).unwrap();
+                        env.storage()
+                            .instance()
+                            .remove(&DataKey::SignerWeight(old));
+                    }
+                    for i in 0..signers.len() {
+                        let new_signer = signers.get(i).unwrap();
+                        env.storage()
+                            .instance()
+                            .set(&DataKey::SignerWeight(new_signer), &1u32);
+                    }
+                    env.storage().instance().set(&DataKey::Signers, &signers);
+                    env.storage()
+                        .instance()
+                        .set(&DataKey::Threshold, &threshold);
+                    ThresholdSet { threshold }.publish(&env);
+                }
+            }
         }
 
         env.storage()

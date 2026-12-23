@@ -1043,6 +1043,13 @@ impl JurisdictionFlag {
     /// Issuer-only. `new_wasm_hash` must identify previously uploaded contract
     /// Wasm, and `delay_ledgers` must be at least
     /// [`MIN_UPGRADE_DELAY_LEDGERS`]. A new proposal replaces any existing one.
+    ///
+    /// Emits `upgprop` with `(issuer, delay_ledgers)`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAuthorized`] if `issuer` is not the stored issuer.
+    /// - [`Error::UpgradeDelayTooShort`] if `delay_ledgers` is below
+    ///   [`MIN_UPGRADE_DELAY_LEDGERS`].
     pub fn propose_upgrade(
         env: Env,
         issuer: Address,
@@ -1067,7 +1074,13 @@ impl JurisdictionFlag {
     }
 
     /// Commit a previously proposed upgrade once its delay has elapsed.
-    /// Issuer-only.
+    /// Issuer-only. Clears the pending proposal and emits `upgcommit` with
+    /// `(issuer,)`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAuthorized`] if `issuer` is not the stored issuer.
+    /// - [`Error::UpgradeNotReady`] if no upgrade is pending or the timelock
+    ///   has not yet elapsed.
     pub fn commit_upgrade(env: Env, issuer: Address) -> Result<(), Error> {
         Self::require_issuer(&env, &issuer)?;
         let state: UpgradeState = env
@@ -1085,10 +1098,16 @@ impl JurisdictionFlag {
         Ok(())
     }
 
-    /// Cancel a pending upgrade proposal. Issuer-only.
+    /// Cancel a pending upgrade proposal. Issuer-only. Clears the pending
+    /// proposal and emits `upgcancel` with `(issuer,)`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAuthorized`] if `issuer` is not the stored issuer.
     pub fn cancel_upgrade(env: Env, issuer: Address) -> Result<(), Error> {
         Self::require_issuer(&env, &issuer)?;
         env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("upgcancel"),), (issuer,));
         Ok(())
     }
     /// Strict single-address auth gate — only the address stored as `issuer`
