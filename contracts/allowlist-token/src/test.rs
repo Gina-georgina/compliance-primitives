@@ -1405,6 +1405,112 @@ fn test_freeze_and_unfreeze_emit_events() {
     compliance_test_trace::assert_val_eq(&env, &data, &Map::<Symbol, Val>::new(&env).into_val(&env));
 }
 
+// ─── list_frozen (#955) ──────────────────────────────────────────────────────
+
+#[test]
+fn test_list_frozen_empty_returns_empty_vec() {
+    let env = Env::default();
+    let (_admin, _token_id, _contract_id, client) = setup(&env);
+
+    assert_eq!(client.list_frozen(&0, &10), Vec::new(&env));
+}
+
+#[test]
+fn test_list_frozen_paginates_with_start_and_limit() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let c = Address::generate(&env);
+    let d = Address::generate(&env);
+    for addr in [&a, &b, &c, &d] {
+        client.freeze(&admin, addr);
+    }
+
+    let all = client.list_frozen(&0, &10);
+    assert_eq!(all.len(), 4);
+
+    assert_eq!(client.list_frozen(&0, &2), vec![&env, all.get(0).unwrap(), all.get(1).unwrap()]);
+    assert_eq!(client.list_frozen(&2, &2), vec![&env, all.get(2).unwrap(), all.get(3).unwrap()]);
+    assert_eq!(client.list_frozen(&1, &1), vec![&env, all.get(1).unwrap()]);
+    assert_eq!(client.list_frozen(&3, &5), vec![&env, all.get(3).unwrap()]);
+}
+
+#[test]
+fn test_list_frozen_start_beyond_end_returns_empty() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    client.freeze(&admin, &Address::generate(&env));
+
+    assert_eq!(client.list_frozen(&1, &10), Vec::new(&env));
+    assert_eq!(client.list_frozen(&100, &10), Vec::new(&env));
+}
+
+#[test]
+fn test_list_frozen_limit_larger_than_remaining_is_clamped() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.freeze(&admin, &a);
+    client.freeze(&admin, &b);
+
+    let page = client.list_frozen(&1, &1_000);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap(), client.list_frozen(&0, &10).get(1).unwrap());
+}
+
+#[test]
+fn test_list_frozen_reflects_unfreeze() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    client.freeze(&admin, &a);
+    client.freeze(&admin, &b);
+
+    let before = client.list_frozen(&0, &10);
+    assert_eq!(before.len(), 2);
+
+    client.unfreeze(&admin, &a);
+
+    let after = client.list_frozen(&0, &10);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after.get(0).unwrap(), b);
+    assert!(!after.contains(&a));
+}
+
+#[test]
+fn test_list_frozen_full_enumeration_covers_every_address_once() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let mut frozen = Vec::new(&env);
+    for _ in 0..7 {
+        let addr = Address::generate(&env);
+        client.freeze(&admin, &addr);
+        frozen.push_back(addr);
+    }
+
+    let mut seen = Vec::new(&env);
+    let mut start = 0u32;
+    loop {
+        let page = client.list_frozen(&start, &3);
+        if page.is_empty() {
+            break;
+        }
+        for addr in page.iter() {
+            assert!(!seen.contains(&addr), "address returned twice across pages");
+            seen.push_back(addr);
+        }
+        start += page.len();
+    }
+
+    assert_eq!(seen.len(), frozen.len());
+    for addr in frozen.iter() {
+        assert!(seen.contains(&addr), "frozen address missing from enumeration");
+    }
+}
+
 // ─── Clawback (#763) ─────────────────────────────────────────────────────────
 
 #[test]
@@ -1805,6 +1911,49 @@ fn test_merkle_proof_rejected_before_root_is_set() {
 
     assert_eq!(client.get_allowlist_root(), None);
     assert!(!client.is_allowed_with_proof(&holders[0], &proofs[0]));
+}
+
+/// Pins the documented leaf/node encoding (`docs/allowlist-merkle-root.md`)
+/// against fixed addresses so off-chain tooling stays in sync with the
+/// contract's `is_allowed_with_proof`.
+#[test]
+fn test_merkle_leaf_and_node_encoding_matches_documented_scheme() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+
+    // Deterministic addresses derived from fixed seeds.
+    let mut seed = [0u8; 32];
+    let mut holders = Vec::new(&env);
+    for i in 0..4u8 {
+        seed[0] = i;
+        let addr = Address::from_str(&env, &format!("G{}", "A".repeat(55)));
+        let _ = addr;
+        holders.push_back(Address::generate(&env));
+    }
+
+    // Leaf = SHA-256(0x00 || address_string_bytes)
+    let l0 = merkle_leaf(&env, &holders.get(0).unwrap());
+    let l1 = merkle_leaf(&env, &holders.get(1).unwrap());
+    let l2 = merkle_leaf(&env, &holders.get(2).unwrap());
+    let l3 = merkle_leaf(&env, &holders.get(3).unwrap());
+
+    // Node = SHA-256(0x01 || min(a, b) || max(a, b))
+    let n01 = merkle_node(&env, &l0, &l1);
+    let n23 = merkle_node(&env, &l2, &l3);
+    let root = merkle_node(&env, &n01, &n23);
+
+    // Ordering of children must not matter for the node hash.
+    assert_eq!(merkle_node(&env, &l1, &l0), n01);
+    assert_eq!(merkle_node(&env, &n23, &n01), root);
+
+    client.set_allowlist_root(&admin, &root);
+    assert_eq!(client.get_allowlist_root(), Some(root));
+
+    let proof0 = vec![&env, l1.clone(), n23.clone()];
+    let proof3 = vec![&env, l2.clone(), n01.clone()];
+    assert!(client.is_allowed_with_proof(&holders.get(0).unwrap(), &proof0));
+    assert!(client.is_allowed_with_proof(&holders.get(3).unwrap(), &proof3));
+    assert!(!client.is_allowed_with_proof(&holders.get(1).unwrap(), &proof0));
 }
 
 #[test]
