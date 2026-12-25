@@ -19,6 +19,7 @@ This repo has two fuzzing layers:
 | `jurisdiction_multicode_add_remove_sequences`  | `contracts/jurisdiction-flag/src/fuzz.rs` (`fuzz_jurisdiction_multicode_add_remove_sequences`) |
 | `circuit_breaker_guardian_sequences`           | `contracts/circuit-breaker/src/fuzz.rs` (`fuzz_circuit_breaker_guardian_sequences`) |
 | `policy_engine_named_policy_sequences`         | none (libFuzzer only; covers the named-policy API)            |
+| `multisig_admin_weighted_sequences`            | none (libFuzzer only; covers weighted signer voting)          |
 
 Setup (once):
 
@@ -35,6 +36,7 @@ cargo +nightly fuzz run jurisdiction_set_get_sequences -- -runs=1000
 cargo +nightly fuzz run jurisdiction_multicode_add_remove_sequences -- -runs=1000
 cargo +nightly fuzz run circuit_breaker_guardian_sequences -- -runs=1000
 cargo +nightly fuzz run policy_engine_named_policy_sequences -- -runs=1000
+cargo +nightly fuzz run multisig_admin_weighted_sequences -- -runs=1000
 ```
 
 Run until stopped (no `-runs` limit) or add `-max_total_time=300` for a
@@ -64,6 +66,13 @@ each chunk is one contract operation. Chunks beyond the per-target op cap
   compared against `get_policy` after every op, and every error must be the
   documented one (`PolicyAlreadyExists`, `PolicyNotFound`,
   `MaxDepthExceeded`, `IndexOutOfBounds`).
+- `multisig_admin_weighted_sequences`: 4 bytes per op. `b0 % 6` = add signer /
+  remove signer / set signer weight / set threshold / propose / approve,
+  `b1 % 5` = signer index, `b2` = weight or threshold argument (bounded to the
+  contract's maximum), `b3 % 3` = proposal index. A per-proposal approval
+  weight model is compared against the contract after every op, and every
+  error must be the documented one (unknown signer, duplicate signer,
+  threshold above total weight, already approved, proposal not found).
 
 ### Extending a target
 
@@ -79,6 +88,42 @@ each chunk is one contract operation. Chunks beyond the per-target op cap
 The fuzz crate depends on `denylist-gate` and `jurisdiction-flag` by path, so
 the contract's public client API is what gets exercised. The in-crate
 harnesses stay the place for cases that need private items.
+
+## multisig-admin weighted signer sequences (`#972`)
+
+Target: `multisig_admin_weighted_sequences` (cargo-fuzz only; there is no
+in-crate seeded-PRNG mirror yet).
+
+Weighted voting adds edge cases around signer weights, threshold changes, and
+approval accumulation. Each iteration decodes a sequence of operations over a
+small signer pool and a small proposal pool:
+
+- add / remove signers (including duplicates and unknown signers),
+- set signer weights (including zero and the maximum weight),
+- set the approval threshold (including values above the total weight),
+- propose and approve, with approvals from random signers.
+
+Invariants checked after every step:
+
+1. **No panic** — every operation returns a documented `Result` and never
+   panics, regardless of the sequence.
+2. **Approval weight model** — the accumulated approval weight for each
+   proposal equals the sum of the weights of the distinct signers that
+   approved it, and a proposal executes only once that sum reaches the
+   threshold in force at approval time.
+3. **Duplicate approvals rejected** — a signer that already approved a
+   proposal gets the documented error and the approval weight is unchanged.
+4. **Threshold bounds** — setting a threshold above the total signer weight
+   is rejected with the documented error and leaves the previous threshold in
+   place.
+5. **Signer set consistency** — the signer list never contains duplicates and
+   removing a signer removes its weight from the total.
+
+Run it with:
+
+```sh
+cargo +nightly fuzz run multisig_admin_weighted_sequences -- -runs=1000
+```
 
 ## jurisdiction-flag (`#87`)
 
