@@ -302,6 +302,23 @@ data   : { "by": <Address> }
 | `address` | `Address` | topic | Address removed from the denylist |
 | `by` | `Address` | data | Admin or compliance officer that authorized the change |
 
+#### `DenyRenew`
+
+Emitted when `renew_denylist_entry(admin, addr, new_until)` extends the expiry
+of an existing time-limited denylist entry. The entry's `until` value is
+replaced with `new_until`; the address stays denied until the new expiry.
+
+```
+topics : ["deny_renew", <address: Address>]
+data   : { "until": <u64>, "by": <Address> }
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `address` | `Address` | topic | Address whose denylist entry was renewed |
+| `until` | `u64` | data | New expiry ledger sequence for the entry |
+| `by` | `Address` | data | Admin or compliance officer that authorized the renewal |
+
 #### `AdminTransferred`
 
 Emitted when `transfer_admin(current_admin, new_admin)` reassigns the admin
