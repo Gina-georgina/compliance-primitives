@@ -345,34 +345,7 @@ pub fn require_not_paused_scope(env: &Env, scope: PauseScope) {
 }
 
 /// Return `Err(err)` if the contract is globally paused or `scope` is paused.
-///
-/// # Parameters
-///
-/// - `env`: the contract environment.
-/// - `scope`: the [`PauseScope`] guarding the caller's operation.
-/// - `err`: the typed error returned when the operation is blocked.
-///
-/// # Semantics
-///
-/// Returns `Err(err)` when [`is_paused_scope`] is `true` — that is, when
-/// `scope` was paused via [`pause_scope`] **or** the contract is globally
-/// paused via [`pause`] / [`pause_with_reason`] / [`pause_until`]. A global
-/// pause overrides every scope. Scoped pauses have no expiry and are cleared by
-/// [`unpause_scope`] (for one scope) or [`unpause`] (for all).
-///
-/// This is a guard helper and requires no authorization. Use it instead of
-/// [`require_not_paused_scope`] in entry points that surface pause state as a
-/// typed contract error (via `?`) rather than panicking.
-///
-/// # Example
-///
-/// ```ignore
-/// pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), Error> {
-///     pausable::require_not_paused_scope_or(&env, PauseScope::Mint, Error::ContractPaused)?;
-///     // ... mint logic ...
-///     Ok(())
-/// }
-/// ```
+#[must_use]
 pub fn require_not_paused_scope_or<E>(env: &Env, scope: PauseScope, err: E) -> Result<(), E> {
     if is_paused_scope(env, scope) {
         Err(err)
@@ -595,6 +568,7 @@ pub fn require_not_paused(env: &Env) {
 ///     // ...
 /// }
 /// ```
+#[must_use]
 pub fn require_not_paused_or<E>(env: &Env, err: E) -> Result<(), E> {
     if is_paused(env) {
         Err(err)
@@ -637,6 +611,7 @@ pub fn require_paused(env: &Env) {
 ///     // ...
 /// }
 /// ```
+#[must_use]
 pub fn require_paused_or<E>(env: &Env, err: E) -> Result<(), E> {
     if !is_paused(env) {
         Err(err)

@@ -422,6 +422,7 @@ impl AllowlistToken {
     }
 
     /// Returns metadata about this contract instance.
+    #[must_use = "metadata lookup result must be checked"]
     pub fn metadata(env: Env) -> Result<Metadata, Error> {
         let admin: Address = env
             .storage()
@@ -435,6 +436,7 @@ impl AllowlistToken {
     }
 
     /// Return the configured admin address.
+    #[must_use = "admin lookup result must be checked"]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -1026,6 +1028,7 @@ impl AllowlistToken {
     ///
     /// Not affected by pause state — reads always succeed. Like `is_allowed`,
     /// it does not extend entry TTLs.
+    #[must_use = "batch allowlist check result must be checked"]
     pub fn is_allowed_batch(env: Env, addresses: Vec<Address>) -> Result<Vec<bool>, Error> {
         if addresses.len() > MAX_BATCH_SIZE {
             return Err(Error::BatchTooLarge);
@@ -1186,6 +1189,7 @@ impl AllowlistToken {
     /// `Err(AddressFrozen)` if either party is frozen. Returns `Ok(false)`
     /// without forwarding if either proof fails, emitting `Blocked`. Otherwise
     /// forwards the transfer to the underlying token and returns `Ok(true)`.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer_with_proof(
         env: Env,
         from: Address,
@@ -1330,6 +1334,7 @@ impl AllowlistToken {
     /// allowlisted, emitting a `Blocked` event for auditability. Checking an
     /// existing allowlist entry extends its TTL when it falls below the
     /// configured threshold.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer(env: Env, from: Address, to: Address, amount: i128) -> Result<bool, Error> {
         Self::extend_instance_ttl(&env);
         if amount < 0 {
