@@ -104,6 +104,25 @@ impl Harness {
         Self::require_admin(&env, &pauser);
         crate::unpause(&env);
     }
+
+    // ─── upgrade / initialize entry points ──────────────────────────────────
+
+    /// One-time initialization. A second call must fail.
+    pub fn initialize(env: Env, admin: Address) {
+        if env.storage().instance().has(&Symbol::new(&env, "initialized")) {
+            panic!("AlreadyInitialized");
+        }
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "initialized"), &true);
+        env.storage().instance().set(&Symbol::new(&env, "admin"), &admin);
+    }
+
+    /// Admin-only upgrade entry point.
+    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: soroban_sdk::BytesN<32>) {
+        Self::require_admin(&env, &admin);
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
 }
 
 impl Harness {
@@ -648,6 +667,59 @@ fn test_cleared_pauser_loses_pause_authority() {
 
     // The previously authorized pauser must no longer be able to pause.
     client.pause_as_pauser(&pauser);
+}
+
+// ─── Issue #983: upgrade entry points reject non-admin callers ──────────────
+
+#[test]
+#[should_panic]
+fn test_upgrade_rejects_non_admin_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register(Harness, ());
+    let client = HarnessClient::new(&env, &id);
+
+    let admin = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    client.initialize(&admin);
+
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    client.upgrade(&stranger, &wasm_hash);
+}
+
+#[test]
+#[should_panic]
+fn test_upgrade_rejects_pauser_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register(Harness, ());
+    let client = HarnessClient::new(&env, &id);
+
+    let admin = Address::generate(&env);
+    let pauser = Address::generate(&env);
+    client.initialize(&admin);
+    client.set_pauser(&admin, &pauser);
+
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    client.upgrade(&pauser, &wasm_hash);
+}
+
+// ─── Issue #985: re-initialization must fail ────────────────────────────────
+
+#[test]
+#[should_panic(expected = "AlreadyInitialized")]
+fn test_initialize_rejects_reinitialization() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register(Harness, ());
+    let client = HarnessClient::new(&env, &id);
+
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+
+    // A second initialize call must fail.
+    let other = Address::generate(&env);
+    client.initialize(&other);
 }
 
 #[test]

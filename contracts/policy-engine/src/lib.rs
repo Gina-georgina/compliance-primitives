@@ -422,11 +422,11 @@ pub const MAX_POLICY_PAGE_SIZE: u32 = 20;
 
 /// Extend the contract's instance storage when its remaining TTL drops below
 /// this many ledgers (~7 days at ~5s/ledger).
-pub const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD;
+pub const INSTANCE_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD;
 
 /// Target remaining TTL, in ledgers, after an extension (~90 days at
 /// ~5s/ledger).
-pub const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO;
+pub const INSTANCE_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO;
 
 /// Outcome of one configured check for a `(from, to)` pair, as reported by
 /// [`PolicyEngine::evaluate_dry_run`].

@@ -240,7 +240,7 @@ pub struct PendingApproval {
 /// first approval (~7 days at 5s per ledger). Once expired, collected
 /// approvals no longer count towards the threshold and the next approval
 /// starts a fresh proposal.
-pub const APPROVAL_TTL_LEDGERS: u32 = 120_960;
+pub const APPROVAL_TTL_LEDGERS: u32 = compliance_ttl::APPROVAL_TTL_LEDGERS;
 
 /// An action that needs `threshold` distinct signer approvals to apply.
 #[contracttype]
@@ -822,9 +822,6 @@ impl DenylistGate {
         expires_at_ledger: Option<u32>,
         source: Option<Symbol>,
     ) -> Result<(), Error> {
-        const MAX_TTL: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO;
-        const THRESHOLD: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD;
-
         Self::reject_if_paused(env)?;
         Self::require_compliance_authority(env, admin)?;
         if let Some(until) = expires_at_ledger {
@@ -839,9 +836,11 @@ impl DenylistGate {
         match &source {
             Some(src) => {
                 env.storage().persistent().set(&source_key, src);
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&source_key, THRESHOLD, MAX_TTL);
+                env.storage().persistent().extend_ttl(
+                    &source_key,
+                    compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD,
+                    compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO,
+                );
             }
             None => env.storage().persistent().remove(&source_key),
         }
@@ -1435,9 +1434,6 @@ impl DenylistGate {
         address: &Address,
         expires_at_ledger: Option<u32>,
     ) {
-        const MAX_TTL: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO;
-        const THRESHOLD: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD;
-
         let key = DataKey::DenyEntry(address.clone());
         let mut entry = match env.storage().persistent().get::<DataKey, DenyEntry>(&key) {
             Some(existing) => existing,
@@ -1452,9 +1448,11 @@ impl DenylistGate {
         };
         entry.expires_at_ledger = expires_at_ledger;
         env.storage().persistent().set(&key, &entry);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, THRESHOLD, MAX_TTL);
+        env.storage().persistent().extend_ttl(
+            &key,
+            compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD,
+            compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO,
+        );
         env.storage()
             .persistent()
             .remove(&DataKey::Denied(address.clone()));

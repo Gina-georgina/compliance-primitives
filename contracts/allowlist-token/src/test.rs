@@ -616,6 +616,66 @@ fn test_double_initialize_fails() {
 }
 
 #[test]
+fn test_reinitialize_with_different_admin_and_token_fails() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let other_admin = Address::generate(&env);
+    let other_token = env.register(MockToken, ());
+
+    let result = client.try_initialize(&other_admin, &other_token);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+    // Original configuration must be untouched.
+    assert_eq!(client.get_admin(), admin);
+}
+
+// ─── Upgrade entry points reject non-admin callers (#983) ────────────────────
+
+#[test]
+fn test_propose_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _token_id, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let new_wasm = BytesN::from_array(&env, &[7; 32]);
+
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_commit_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let new_wasm = BytesN::from_array(&env, &[7; 32]);
+
+    client.propose_upgrade(&admin, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_commit_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_cancel_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let new_wasm = BytesN::from_array(&env, &[7; 32]);
+
+    client.propose_upgrade(&admin, &new_wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_cancel_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
 fn test_add_to_allowlist_emits_allow_add_event() {
     let env = Env::default();
     let (admin, _token_id, contract_id, client) = setup(&env);

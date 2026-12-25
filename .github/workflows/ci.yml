@@ -308,6 +308,16 @@ jobs:
             exit 1
           fi
 
+  contracterror-discriminants:
+    name: contracterror discriminant stability check
+    runs-on: ubuntu-latest
+    # Every #[contracterror] enum must declare explicit, unique, documented
+    # discriminants: changing them silently breaks clients (#986).
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify #[contracterror] discriminants are stable and documented
+        run: python3 scripts/check-contracterror-discriminants.py
+
   examples-test:
     name: test all examples
     runs-on: ubuntu-latest

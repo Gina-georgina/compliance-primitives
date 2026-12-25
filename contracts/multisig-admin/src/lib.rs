@@ -307,18 +307,16 @@ pub struct MigratedToWeighted {
 
 /// Extend the instance TTL when it drops below this many ledgers
 /// (~1 day at ~5s/ledger).
-pub const INSTANCE_TTL_THRESHOLD: u32 = 17_280;
+pub const INSTANCE_TTL_THRESHOLD: u32 = ttl_policy::INSTANCE_TTL_THRESHOLD;
 
 /// Target remaining instance TTL after extension (~30 days at ~5s/ledger).
-pub const INSTANCE_TTL_EXTEND_TO: u32 = 518_400;
+pub const INSTANCE_TTL_EXTEND_TO: u32 = ttl_policy::INSTANCE_TTL_EXTEND_TO;
 
 /// Refresh the TTL of the contract instance (and therefore of every
 /// instance-storage entry: signers, threshold, proposals, pause flag).
 /// Called on every write path so live state survives Soroban archival.
 fn extend_instance_ttl(env: &Env) {
-    env.storage()
-        .instance()
-        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    ttl_policy::extend_instance_ttl(env);
 }
 
 #[contracttype]

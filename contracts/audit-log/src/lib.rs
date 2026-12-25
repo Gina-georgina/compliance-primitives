@@ -162,10 +162,10 @@ pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
 
 /// Extend a persistent log entry when its remaining TTL drops below this many
 /// ledgers (~7 days at ~5s/ledger).
-pub const ENTRY_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD;
+pub const ENTRY_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD;
 /// Target remaining TTL, in ledgers, after an entry is extended (~90 days at
 /// ~5s/ledger).
-pub const ENTRY_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO;
+pub const ENTRY_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO;
 
 // ---------------------------------------------------------------------------
 // Storage types
