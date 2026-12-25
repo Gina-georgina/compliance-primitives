@@ -91,6 +91,42 @@ The fuzz crate depends on `denylist-gate` and `jurisdiction-flag` by path, so
 the contract's public client API is what gets exercised. The in-crate
 harnesses stay the place for cases that need private items.
 
+## multisig-admin weighted signer sequences (`#972`)
+
+Target: `multisig_admin_weighted_sequences` (cargo-fuzz only; there is no
+in-crate seeded-PRNG mirror yet).
+
+Weighted voting adds edge cases around signer weights, threshold changes, and
+approval accumulation. Each iteration decodes a sequence of operations over a
+small signer pool and a small proposal pool:
+
+- add / remove signers (including duplicates and unknown signers),
+- set signer weights (including zero and the maximum weight),
+- set the approval threshold (including values above the total weight),
+- propose and approve, with approvals from random signers.
+
+Invariants checked after every step:
+
+1. **No panic** — every operation returns a documented `Result` and never
+   panics, regardless of the sequence.
+2. **Approval weight model** — the accumulated approval weight for each
+   proposal equals the sum of the weights of the distinct signers that
+   approved it, and a proposal executes only once that sum reaches the
+   threshold in force at approval time.
+3. **Duplicate approvals rejected** — a signer that already approved a
+   proposal gets the documented error and the approval weight is unchanged.
+4. **Threshold bounds** — setting a threshold above the total signer weight
+   is rejected with the documented error and leaves the previous threshold in
+   place.
+5. **Signer set consistency** — the signer list never contains duplicates and
+   removing a signer removes its weight from the total.
+
+Run it with:
+
+```sh
+cargo +nightly fuzz run multisig_admin_weighted_sequences -- -runs=1000
+```
+
 ## jurisdiction-flag (`#87`)
 
 Harness: `contracts/jurisdiction-flag/src/fuzz.rs`

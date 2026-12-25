@@ -12,6 +12,11 @@ A SEP-41-compatible token wrapper that gates transfers against an on-chain allow
 | `remove_multiple_from_allowlist(admin, addresses)` | Remove up to `MAX_BATCH_SIZE` addresses. |
 | `is_allowed(address) -> bool` | Read whether an address is currently allowed. Expired entries read as `false`. |
 | `get_allowlist_entry(address) -> Option<AllowlistEntry>` | Read the raw stored entry, including its `expiration_ledger`. |
+| `list_frozen(start, limit) -> Vec<Address>` | Paginated view of frozen addresses. `start` is the zero-based index into the frozen set and `limit` is the maximum page size (clamped to `MAX_BATCH_SIZE`). Returns up to `limit` addresses beginning at `start`; returns an empty vector when `start` is at or past the end of the set. |
 | `transfer(from, to, amount)` | Transfer only when the compliance policy permits it. |
 
 This is a reference interface; confirm the deployed contract configuration before invoking write methods.
+
+## Merkle proofs (`is_allowed_with_proof`)
+
+`is_allowed_with_proof` verifies membership against an off-chain Merkle tree. Off-chain tooling must build trees using the same leaf and node encoding as the contract; see the Merkle leaf/node encoding section for the exact hashing details and a worked example.
