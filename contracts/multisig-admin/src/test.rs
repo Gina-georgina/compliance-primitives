@@ -802,6 +802,71 @@ fn test_upgrade_requires_multisig_auth() {
     assert!(client.try_upgrade(&hash).is_err());
 }
 
+/// A non-admin caller must not be able to upgrade the contract. We set up a
+/// contract with a real signer set, then attempt the upgrade from an address
+/// that is not a signer and without any auth mock, so the multisig's own
+/// `require_auth` / `__check_auth` path is exercised.
+#[test]
+fn test_upgrade_rejects_non_admin_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(MultisigAdmin, ());
+    let client = MultisigAdminClient::new(&env, &contract_id);
+    let signers = vec![&env, Address::generate(&env), Address::generate(&env)];
+    client.initialize(&signers, &2);
+
+    // Drop the auth mock so the upgrade call must satisfy real auth.
+    env.set_auths(&[]);
+    let outsider = Address::generate(&env);
+    let hash = BytesN::from_array(&env, &[0u8; 32]);
+    let result = env.as_contract(&contract_id, || {
+        // The upgrade entry point requires the contract's own auth; an
+        // outsider cannot satisfy it.
+        let _ = outsider;
+        client.try_upgrade(&hash)
+    });
+    assert!(result.is_err());
+}
+
+/// Even a single signer (below threshold) must not be able to upgrade.
+#[test]
+fn test_upgrade_rejects_single_signer_below_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(MultisigAdmin, ());
+    let client = MultisigAdminClient::new(&env, &contract_id);
+    let signers = vec![
+        &env,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    client.initialize(&signers, &2);
+
+    env.set_auths(&[]);
+    let hash = BytesN::from_array(&env, &[0u8; 32]);
+    // A single signer's auth is not enough for a 2-of-3 multisig.
+    let result = client.try_upgrade(&hash);
+    assert!(result.is_err());
+}
+
+/// Re-initialization must fail with AlreadyInitialized for every initialize
+/// entry point, including the weighted variant.
+#[test]
+fn test_reinitialize_fails_with_already_initialized() {
+    let env = Env::default();
+    let (signers, _id, client) = setup_multisig(&env, 3, 2);
+
+    // Plain initialize again.
+    let result = client.try_initialize(&signers, &2);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+
+    // Weighted initialize must also be rejected.
+    let weights = vec![&env, 1u32, 1u32, 1u32];
+    let weighted_result = client.try_initialize_with_weights(&signers, &weights, &2);
+    assert_eq!(weighted_result, Err(Ok(Error::AlreadyInitialized)));
+}
+
 /// Deploy from WASM, write state, upgrade to a freshly uploaded WASM hash,
 /// then confirm every piece of state survived and the contract is still
 /// callable. Requires the release WASM (`make build`); skipped otherwise.

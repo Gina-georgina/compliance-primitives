@@ -83,10 +83,10 @@ contractmeta!(key = "source", val = env!("CARGO_PKG_REPOSITORY"));
 
 /// Extend a persistent allowlist entry when its remaining TTL drops below
 /// this many ledgers (~7 days at ~5s/ledger on mainnet).
-pub(crate) const ALLOWED_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+pub(crate) const ALLOWED_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD; // ~7 days
 
 /// Target remaining TTL after extension (~90 days at ~5s/ledger).
-pub(crate) const ALLOWED_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+pub(crate) const ALLOWED_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 /// Maximum number of addresses accepted by a batch allowlist operation.
 pub const MAX_BATCH_SIZE: u32 = 45;
@@ -98,9 +98,9 @@ pub const MAX_MERKLE_PROOF_LEN: u32 = 32;
 /// Instance-storage TTL policy: whenever the remaining instance TTL drops
 /// below [`INSTANCE_TTL_THRESHOLD`], it is bumped back up to
 /// [`INSTANCE_TTL_EXTEND_TO`]. Matches `compliance-aggregator`.
-pub const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+pub const INSTANCE_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD; // ~7 days
 /// Target instance TTL after an extension.
-pub const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+pub const INSTANCE_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 #[contracttype]
 #[derive(Clone)]
@@ -365,7 +365,7 @@ pub struct CheckResult {
 }
 
 /// Minimum upgrade review window, approximately one day at five seconds per ledger.
-pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
+pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = ttl_policy::MIN_UPGRADE_DELAY_LEDGERS;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -435,6 +435,7 @@ impl AllowlistToken {
     }
 
     /// Return the configured admin address.
+    #[must_use = "admin lookup result must be checked"]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -1026,6 +1027,7 @@ impl AllowlistToken {
     ///
     /// Not affected by pause state — reads always succeed. Like `is_allowed`,
     /// it does not extend entry TTLs.
+    #[must_use = "batch allowlist check result must be checked"]
     pub fn is_allowed_batch(env: Env, addresses: Vec<Address>) -> Result<Vec<bool>, Error> {
         if addresses.len() > MAX_BATCH_SIZE {
             return Err(Error::BatchTooLarge);
@@ -1186,6 +1188,7 @@ impl AllowlistToken {
     /// `Err(AddressFrozen)` if either party is frozen. Returns `Ok(false)`
     /// without forwarding if either proof fails, emitting `Blocked`. Otherwise
     /// forwards the transfer to the underlying token and returns `Ok(true)`.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer_with_proof(
         env: Env,
         from: Address,
@@ -1330,6 +1333,7 @@ impl AllowlistToken {
     /// allowlisted, emitting a `Blocked` event for auditability. Checking an
     /// existing allowlist entry extends its TTL when it falls below the
     /// configured threshold.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer(env: Env, from: Address, to: Address, amount: i128) -> Result<bool, Error> {
         Self::extend_instance_ttl(&env);
         if amount < 0 {

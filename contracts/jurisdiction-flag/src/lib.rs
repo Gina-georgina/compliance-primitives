@@ -108,9 +108,9 @@ fn is_known_country(code: [u8; 2]) -> bool {
 }
 
 /// Extend persistent jurisdiction entries below 120,960 ledgers (~7 days).
-const TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD;
+const TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD;
 /// Target 1,555,200 ledgers (~90 days) after extension.
-const TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO;
+const TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO;
 
 /// Maximum number of entries accepted by `set_multiple_jurisdictions` in a
 /// single call. Keeps transaction costs bounded and prevents resource
@@ -120,9 +120,9 @@ pub const MAX_BATCH_SIZE: u32 = 100;
 /// Instance-storage TTL policy: whenever the remaining instance TTL drops
 /// below [`INSTANCE_TTL_THRESHOLD`], it is bumped back up to
 /// [`INSTANCE_TTL_EXTEND_TO`]. Matches `compliance-aggregator`.
-pub const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+pub const INSTANCE_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD; // ~7 days
 /// Target instance TTL after an extension.
-pub const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+pub const INSTANCE_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 /// Maximum number of jurisdiction codes that can be attached to a single
 /// address. Enforced in `add_jurisdiction` to prevent a compromised or buggy
@@ -348,6 +348,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the configured issuer address.
+    #[must_use]
     pub fn get_issuer(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -701,6 +702,7 @@ impl JurisdictionFlag {
     }
 
     /// Return whether a permitted country implies its subdivisions.
+    #[must_use]
     pub fn get_subdivision_inheritance(env: Env) -> bool {
         !env.storage()
             .instance()
@@ -726,6 +728,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the configured per-address cooldown in ledgers (`0` = none).
+    #[must_use]
     pub fn get_jurisdiction_cooldown(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -863,6 +866,7 @@ impl JurisdictionFlag {
     ///
     /// Returns `None` if the flag has a `valid_until` that is strictly less
     /// than the current ledger sequence, publishing `JurisdictionExpired`.
+    #[must_use]
     pub fn get_jurisdiction(env: Env, address: Address) -> Option<String> {
         Self::load_active_jurisdictions(&env, &address).iter().next()
     }
@@ -874,6 +878,7 @@ impl JurisdictionFlag {
     /// expire and addresses with no flag at all. The expiry is returned even
     /// after it has passed, so integrators can compare it with the current
     /// ledger to warn users before a flag lapses. Does not publish events.
+    #[must_use]
     pub fn get_jurisdiction_expiry(env: Env, address: Address) -> Option<u32> {
         env.storage().persistent().get(&DataKey::ValidUntil(address))
     }
@@ -893,6 +898,7 @@ impl JurisdictionFlag {
     /// code and none of them match the list.
     ///
     /// Returns `Err(Error::EmptyAllowedCodes)` if the `allowed_codes` list is empty.
+    #[must_use]
     pub fn is_permitted_jurisdiction(
         env: Env,
         address: Address,
@@ -957,12 +963,13 @@ impl JurisdictionFlag {
         env.storage().persistent().set(&key, &codes);
         env.storage()
             .persistent()
-            .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         GroupSet { name, codes }.publish(&env);
         Ok(())
     }
 
     /// Return the member codes of group `name`, if defined.
+    #[must_use]
     pub fn get_group(env: Env, name: String) -> Option<Vec<String>> {
         env.storage().persistent().get(&DataKey::Group(name))
     }
@@ -977,6 +984,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the current [`JurisdictionMode`] (default `AllowList`).
+    #[must_use]
     pub fn get_mode(env: Env) -> JurisdictionMode {
         env.storage()
             .instance()
@@ -989,6 +997,7 @@ impl JurisdictionFlag {
     /// Callers must verify this matches the interface version they were built
     /// against before calling [`is_compliant`](Self::is_compliant); a mismatch
     /// means the return type or reason codes may have changed.
+    #[must_use]
     pub fn interface_version(_env: Env) -> u32 {
         COMPLIANCE_CHECK_INTERFACE_VERSION
     }
@@ -1013,6 +1022,7 @@ impl JurisdictionFlag {
     /// "has this address been assigned a jurisdiction at all".
     ///
     /// Not affected by pause state — reads always succeed.
+    #[must_use]
     pub fn is_compliant(env: Env, address: Address) -> CheckResult {
         if Self::get_jurisdiction(env, address).is_some() {
             CheckResult {
@@ -1037,7 +1047,7 @@ impl JurisdictionFlag {
     fn extend_instance_ttl(env: &Env) {
         env.storage()
             .instance()
-            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     fn reject_if_paused(env: &Env) -> Result<(), Error> {
@@ -1270,7 +1280,7 @@ impl JurisdictionFlag {
     fn extend_jurisdiction_ttl(env: &Env, key: &DataKey) {
         env.storage()
             .persistent()
-            .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            .extend_ttl(key, ttl_policy::TTL_THRESHOLD, ttl_policy::TTL_EXTEND_TO);
     }
 
     /// Like `load_jurisdictions`, but returns no codes (and publishes

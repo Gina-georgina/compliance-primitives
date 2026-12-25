@@ -871,3 +871,79 @@ fn test_upgrade_flow_is_admin_only() {
     assert_eq!(client.try_commit_upgrade(&guardian), Err(Ok(Error::NotAuthorized)));
     assert_eq!(client.try_cancel_upgrade(&guardian), Err(Ok(Error::NotAuthorized)));
 }
+
+// ---- #983 negative tests: every upgrade entry point rejects non-admins ----
+
+#[test]
+fn test_propose_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let guardian = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    client.add_guardian(&admin, &guardian);
+    let wasm = BytesN::from_array(&env, &[7; 32]);
+
+    assert_eq!(
+        client.try_propose_upgrade(&guardian, &wasm, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(
+        client.try_propose_upgrade(&outsider, &wasm, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(client.get_pending_upgrade(), None);
+}
+
+#[test]
+fn test_commit_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let guardian = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    client.add_guardian(&admin, &guardian);
+    let wasm = BytesN::from_array(&env, &[7; 32]);
+
+    client.propose_upgrade(&admin, &wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+    let ready = env.ledger().sequence() + MIN_UPGRADE_DELAY_LEDGERS;
+    env.ledger().set_sequence_number(ready);
+
+    assert_eq!(client.try_commit_upgrade(&guardian), Err(Ok(Error::NotAuthorized)));
+    assert_eq!(client.try_commit_upgrade(&outsider), Err(Ok(Error::NotAuthorized)));
+    // The pending upgrade is untouched by the rejected attempts.
+    assert!(client.get_pending_upgrade().is_some());
+}
+
+#[test]
+fn test_cancel_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let guardian = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    client.add_guardian(&admin, &guardian);
+    let wasm = BytesN::from_array(&env, &[7; 32]);
+
+    client.propose_upgrade(&admin, &wasm, &MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(client.try_cancel_upgrade(&guardian), Err(Ok(Error::NotAuthorized)));
+    assert_eq!(client.try_cancel_upgrade(&outsider), Err(Ok(Error::NotAuthorized)));
+    // The pending upgrade is still in place.
+    assert!(client.get_pending_upgrade().is_some());
+}
+
+// ---- #985 re-initialization must fail ----
+
+#[test]
+fn test_reinitialize_fails_with_already_initialized() {
+    let env = Env::default();
+    let (admin, client) = setup(&env);
+    let other = Address::generate(&env);
+
+    assert_eq!(client.try_initialize(&admin), Err(Ok(Error::AlreadyInitialized)));
+    assert_eq!(client.try_initialize(&other), Err(Ok(Error::AlreadyInitialized)));
+
+    // The original admin remains in control.
+    let metadata = client.metadata();
+    assert_eq!(metadata.admin, admin);
+    client.freeze(&admin, &None);
+    assert!(client.is_frozen());
+}

@@ -156,7 +156,28 @@ enum DataKey {
     Pauser,
 }
 
-///Feature-level pause scope (#805). A global pause overrides every scope.
+/// Feature-level pause scope (#805).
+///
+/// A scope identifies a category of operations that can be paused
+/// independently of the global pause flag, so an incident affecting one
+/// feature (e.g. minting) does not have to halt the whole contract.
+///
+/// **Global pause overrides every scope**: while [`is_paused`] returns `true`,
+/// every scope is treated as paused regardless of whether it was individually
+/// paused via [`pause_scope`]. Scoped pauses are stored in instance storage
+/// under [`DataKey::PausedScopes`] and are cleared by [`unpause`] as well as by
+/// [`unpause_scope`] for the individual scope.
+///
+/// # Example
+///
+/// ```ignore
+/// use pausable::PauseScope;
+///
+/// pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), Error> {
+///     pausable::require_not_paused_scope_or(&env, PauseScope::Mint, Error::Paused)?;
+///     // ... mint logic ...
+/// }
+/// ```
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PauseScope {
@@ -211,6 +232,13 @@ pub fn unpause_scope(env: &Env, scope: PauseScope) {
 }
 
 /// Returns `true` when the contract is globally paused or `scope` is paused.
+///
+/// # Parameters
+///
+/// - `env`: the contract environment.
+/// - `scope`: the [`PauseScope`] to query.
+///
+/// # Semantics
 ///
 /// A global pause overrides every scope, so callers guarding a specific
 /// feature with [`require_not_paused_scope`] also stop during a full stop.

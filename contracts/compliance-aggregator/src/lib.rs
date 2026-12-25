@@ -263,18 +263,11 @@ pub trait AllowlistTokenInterface {
 /// (90 − 7), its state never becomes archived. Extending only below the
 /// threshold keeps the per-write rent cost to at most one bump per ~83 days.
 ///
-/// Extend the instance TTL when its remaining TTL drops below this many
-/// ledgers (~7 days at ~5s/ledger on mainnet).
-pub(crate) const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
-
-/// Target remaining instance TTL after extension (~90 days at ~5s/ledger).
-pub(crate) const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
-
 /// Bump the contract instance TTL (and therefore every instance-storage
-/// entry) according to the policy documented above. Called from every
+/// entry) according to the shared `ttl-policy` crate. Called from every
 /// storage write path.
 fn extend_instance_ttl(env: &Env) {
-    env.storage().instance().extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    ttl_policy::extend_instance_ttl(env);
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +646,7 @@ impl ComplianceAggregator {
     /// Returns the configured admin address.
     ///
     /// Returns `Error::NotInitialized` if `initialize` has not been called.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)
     }
@@ -795,6 +789,7 @@ impl ComplianceAggregator {
     /// - `checks` is the per-primitive result list in deterministic order.
     ///
     /// Returns `Error::NoChecksRegistered` if no check source is configured.
+    #[must_use]
     pub fn check_address(
         env: Env,
         address: Address,
@@ -850,6 +845,7 @@ impl ComplianceAggregator {
 
     /// Detailed variant of `check_address` that returns a structured reason
     /// for each failed source while preserving the overall boolean result.
+    #[must_use]
     pub fn check_address_with_failures(
         env: Env,
         address: Address,
@@ -872,6 +868,7 @@ impl ComplianceAggregator {
     /// primitive calls, Soroban's host caches contract instance reads within
     /// the same transaction so repeated calls to the same gate or flag address
     /// re-use the already-loaded instance.
+    #[must_use]
     pub fn check_all(
         env: Env,
         addresses: Vec<Address>,
@@ -946,6 +943,7 @@ impl ComplianceAggregator {
 
     /// Detailed variant of `check_all` that includes structured failure
     /// reasons while retaining the per-address boolean result.
+    #[must_use]
     pub fn check_all_with_failures(
         env: Env,
         addresses: Vec<Address>,
@@ -976,6 +974,7 @@ impl ComplianceAggregator {
     /// call fan-out) with `MAX_BATCH_SIZE`. Returns
     /// `Error::EmptyAddressList` for an empty input and
     /// `Error::BatchTooLarge` if `addresses.len() > MAX_BATCH_SIZE`.
+    #[must_use]
     pub fn batch_check(
         env: Env,
         addresses: Vec<Address>,
