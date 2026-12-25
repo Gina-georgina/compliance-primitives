@@ -38,6 +38,12 @@
 //! change for an address within `cooldown` ledgers of its previous change is
 //! rejected with `Error::JurisdictionCooldownActive`. Removals are exempt.
 //!
+//! **Groups**: the issuer can define named jurisdiction groups (e.g. `EU`)
+//! with `set_group`; a group name may then be passed in `allowed_codes` to
+//! `is_permitted_jurisdiction`. `get_group(name)` returns a group's members
+//! and `list_groups()` enumerates every defined group name (bounded by
+//! [`MAX_GROUPS`]).
+//!
 //! **Callers**: the configured issuer or compliance officer may call
 //! `set_jurisdiction`, `set_jurisdiction_until`, `add_jurisdiction`, and
 //! `set_multiple_jurisdictions`; only the issuer may call
@@ -88,6 +94,261 @@ use validation::{is_subdivision_of, validate_jurisdiction_code};
 // is live.
 contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
 contractmeta!(key = "source", val = env!("CARGO_PKG_REPOSITORY"));
+
+/// Current version of the shared `ComplianceCheck` trait implemented by this
+/// contract (#808). Callers must compare this against the version they were
+/// built against before invoking `is_compliant`.
+pub const COMPLIANCE_CHECK_INTERFACE_VERSION: u32 = 2;
+
+/// Reason code returned by `is_compliant` when the address has at least one
+/// active jurisdiction code.
+pub const CHECK_CODE_OK: u32 = 0;
+/// Reason code returned by `is_compliant` when the address has no active
+/// jurisdiction code (never flagged, or its flag expired).
+pub const CHECK_CODE_NO_JURISDICTION: u32 = 3;
+
+/// Result of a shared `ComplianceCheck` check (#807): whether the address is
+/// allowed, plus a reason code explaining the outcome.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckResult {
+    pub allowed: bool,
+    pub code: u32,
+}
+
+/// Length in bytes of an ISO 3166-1 alpha-2 code.
+const JURISDICTION_CODE_LEN: u32 = 2;
+/// Maximum length of an ISO 3166-2 subdivision code (`CC-SSS`).
+const SUBDIVISION_CODE_MAX_LEN: u32 = 6;
+
+/// Bitmap of officially assigned ISO 3166-1 alpha-2 codes (249 entries).
+/// Bit `(a - 'A') * 26 + (b - 'A')` is set when code `ab` is assigned.
+/// A constant-time lookup keeps validation cost flat (#775).
+pub const ISO_3166_1_BITMAP: [u32; 22] = [
+    0xEEDF5978, 0xDEDDBDEF, 0x15843F27, 0x0E00D480, 0xB0095C00, 0x0015FB9F, 0x7818068D, 0x0340400F, 0xF42B1D00, 0xFD4F8141, 0x25D7FFFC, 0x0100084B, 0x538F3C40, 0x40000001, 0xFDF15100, 0x9FBB3AE7, 0x0410419A, 0x00408557, 0x00004002, 0x00100000, 0x00400408, 0x00000001,
+];
+
+/// Returns `true` if `code` is an officially assigned ISO 3166-1 alpha-2
+/// code. `code` must already be two uppercase ASCII letters.
+fn is_known_country(code: [u8; 2]) -> bool {
+    let idx = (code[0] - b'A') as usize * 26 + (code[1] - b'A') as usize;
+    ISO_3166_1_BITMAP[idx / 32] & (1u32 << (idx % 32)) != 0
+}
+
+/// Extend persistent jurisdiction entries below 120,960 ledgers (~7 days).
+const TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD;
+/// Target 1,555,200 ledgers (~90 days) after extension.
+const TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO;
+
+/// Maximum number of entries accepted by `set_multiple_jurisdictions` in a
+/// single call. Keeps transaction costs bounded and prevents resource
+/// exhaustion.
+pub const MAX_BATCH_SIZE: u32 = 100;
+
+/// Instance-storage TTL policy: whenever the remaining instance TTL drops
+/// below [`INSTANCE_TTL_THRESHOLD`], it is bumped back up to
+/// [`INSTANCE_TTL_EXTEND_TO`]. Matches `compliance-aggregator`.
+pub const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+/// Target instance TTL after an extension.
+pub const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+
+/// Maximum number of jurisdiction codes that can be attached to a single
+/// address. Enforced in `add_jurisdiction` to prevent a compromised or buggy
+/// officer key from attaching so many codes that every later
+/// `is_permitted_jurisdiction` call (which does `allowed_codes × codes`
+/// comparisons) exceeds the CPU budget inside a consumer's transfer.
+///
+/// The value 8 is chosen to be well within the Soroban per-invocation CPU
+/// budget for all realistic `allowed_codes` list sizes, while covering any
+/// legitimate multi-jurisdiction use case (an address is rarely subject to
+/// more than a handful of applicable codes).
+pub const MAX_CODES_PER_ADDRESS: u32 = 8;
+/// Maximum number of member codes in one named jurisdiction group.
+pub const MAX_GROUP_CODES: u32 = 64;
+/// Maximum length in bytes of a jurisdiction group name.
+pub const MAX_GROUP_NAME_LEN: u32 = 32;
+/// Maximum number of named jurisdiction groups that can be defined at once.
+/// Bounds the size of the group-name index returned by `list_groups`.
+pub const MAX_GROUPS: u32 = 64;
+
+/// Minimum delay for a WASM upgrade proposal (~1 day at 5 seconds per ledger).
+pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
+
+#[contracttype]
+#[derive(Clone)]
+enum DataKey {
+    /// The issuer address, set once in `initialize`. Instance storage.
+    Issuer,
+    ComplianceOfficer,
+    Jurisdiction(Address),
+    Jurisdictions(Address),
+    /// Optional expiry ledger for the address's jurisdiction codes. Absent =
+    /// never expires.
+    ValidUntil(Address),
+    Paused,
+    /// Pending issuer address proposed via `propose_issuer`. Instance storage.
+    PendingIssuer,
+    /// Pending issuer-authorized WASM upgrade proposal. Instance storage.
+    PendingUpgrade,
+    /// When `true`, a permitted country does NOT imply its subdivisions.
+    /// Absent / `false` = subdivisions inherit (default). Instance storage.
+    StrictSubdivisions,
+    /// Per-address jurisdiction-change cooldown in ledgers. Instance storage.
+    Cooldown,
+    /// Ledger sequence of the address's last jurisdiction change. Persistent.
+    LastChange(Address),
+    /// Named jurisdiction group (e.g. `EU`) -> member codes. Persistent storage.
+    Group(String),
+    /// Index of all defined group names, in creation order. Persistent storage.
+    GroupNames,
+    /// Contract-level [`JurisdictionMode`]. Instance storage; absent = allow-list.
+    Mode,
+}
+
+/// How `is_permitted_jurisdiction` interprets its code list.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JurisdictionMode {
+    /// The list names permitted jurisdictions (default).
+    AllowList,
+    /// The list names blocked jurisdictions; everything else is permitted.
+    BlockList,
+}
+
+/// Emitted when a named jurisdiction group is defined or replaced.
+#[contractevent]
+pub struct GroupSet {
+    #[topic]
+    pub name: String,
+    pub codes: Vec<String>,
+}
+
+/// Emitted when the contract-level jurisdiction mode changes.
+#[contractevent]
+pub struct ModeSet {
+    pub mode: JurisdictionMode,
+}
+
+/// Emitted whenever a jurisdiction flag is set.
+#[contractevent]
+pub struct JurisdictionSet {
+    #[topic]
+    pub address: Address,
+    pub code: String,
+    /// Stored codes before this call; empty if none were set. Includes codes
+    /// whose `valid_until` has already passed.
+    pub previous: Vec<String>,
+}
+
+/// Emitted when a read encounters a flag whose `valid_until` has passed.
+#[contractevent]
+pub struct JurisdictionExpired {
+    #[topic]
+    pub address: Address,
+}
+
+#[contractevent]
+pub struct JurisdictionRemoved {
+    #[topic]
+    pub address: Address,
+}
+
+/// Emitted when the issuer role is reassigned via `transfer_issuer`.
+#[contractevent]
+pub struct IssuerTransferred {
+    #[topic]
+    pub old_issuer: Address,
+    #[topic]
+    pub new_issuer: Address,
+}
+
+/// Emitted when `propose_issuer` is called.
+#[contractevent]
+pub struct IssuerProposed {
+    #[topic]
+    pub current_issuer: Address,
+    #[topic]
+    pub proposed_issuer: Address,
+}
+
+/// Emitted when the current issuer cancels a pending proposal.
+#[contractevent]
+pub struct IssuerProposalCancelled {
+    #[topic]
+    pub issuer: Address,
+}
+
+/// Emitted when `set_compliance_officer` assigns the compliance-officer role.
+#[contractevent]
+pub struct ComplianceOfficerSet {
+    #[topic]
+    pub issuer: Address,
+    pub officer: Address,
+}
+
+/// Emitted when `revoke_compliance_officer` removes an existing officer.
+/// `officer` is the address that held the role before revocation.
+#[contractevent]
+pub struct ComplianceOfficerRevoked {
+    #[topic]
+    pub issuer: Address,
+    pub officer: Address,
+}
+
+#[contractevent]
+pub struct Paused {
+    #[topic]
+    pub issuer: Address,
+}
+
+#[contractevent]
+pub struct Unpaused {
+    #[topic]
+    pub issuer: Address,
+}
+
+/// Delayed issuer upgrade proposal.
+#[contracttype]
+#[derive(Clone)]
+pub struct UpgradeState {
+    pub new_wasm: BytesN<32>,
+    pub activated_at: u64,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    NotInitialized = 1,
+    AlreadyInitialized = 2,
+    NotAuthorized = 3,
+    /// Caller supplied an argument that is structurally invalid.
+    InvalidInput = 4,
+    ContractPaused = 5,
+    /// `set_jurisdiction` was given a `code` that is not exactly two
+    /// uppercase ASCII letters (ISO 3166-1 alpha-2). Also covers the empty
+    /// string (#81), so there is one variant for every malformed code.
+    InvalidJurisdictionCode = 6,
+    /// The `allowed_codes` list passed to `is_permitted_jurisdiction` was empty.
+    EmptyAllowedCodes = 7,
+    /// `accept_issuer` was called when no transfer is in progress.
+    NoPendingIssuer = 8,
+    /// The address calling `accept_issuer` does not match the pending issuer
+    /// stored by `propose_issuer`.
+    PendingIssuerMismatch = 9,
+    /// `add_jurisdiction` was called when the address already has
+    /// [`MAX_CODES_PER_ADDRESS`] codes attached.
+    TooManyCodes = 10,
+    /// A jurisdiction change was attempted for an address before its
+    /// configured cooldown elapsed (#777).
+    JurisdictionCooldownActive = 11,
+    /// `set_group` was given an empty or malformed group name, or no codes.
+    InvalidGroup = 12,
+    /// Upgrade delay is shorter than [`MIN_UPGRADE_DELAY_LEDGERS`].
+    UpgradeDelayTooShort = 13,
+    /// No upgrade is pending, or its timelock has not elapsed.
+    UpgradeNotReady = 14,
+}
 
 #[contract]
 pub struct JurisdictionFlag;
@@ -714,6 +975,10 @@ impl JurisdictionFlag {
     /// Issuer-only. `codes` must be non-empty valid alpha-2 codes, at most
     /// [`MAX_GROUP_CODES`]. Group names may then be passed to
     /// [`is_permitted_jurisdiction`](Self::is_permitted_jurisdiction).
+    ///
+    /// At most [`MAX_GROUPS`] distinct group names may exist at once; defining
+    /// a new name beyond that limit returns [`Error::TooManyCodes`]. Replacing
+    /// an existing group does not consume a new slot.
     pub fn set_group(
         env: Env,
         issuer: Address,
@@ -732,6 +997,15 @@ impl JurisdictionFlag {
             validate_jurisdiction_code(&code)?;
         }
         let key = DataKey::Group(name.clone());
+        let is_new = !env.storage().persistent().has(&key);
+        if is_new {
+            let mut names = Self::load_group_names(&env);
+            if names.len() >= MAX_GROUPS {
+                return Err(Error::TooManyCodes);
+            }
+            names.push_back(name.clone());
+            Self::store_group_names(&env, &names);
+        }
         env.storage().persistent().set(&key, &codes);
         env.storage()
             .persistent()
@@ -744,6 +1018,16 @@ impl JurisdictionFlag {
     #[must_use]
     pub fn get_group(env: Env, name: String) -> Option<Vec<String>> {
         env.storage().persistent().get(&DataKey::Group(name))
+    }
+
+    /// Return the names of all defined jurisdiction groups, in the order they
+    /// were first created.
+    ///
+    /// Read-only and callable by anyone (no auth). The result is bounded by
+    /// [`MAX_GROUPS`], so a single call always fits within Soroban read
+    /// limits. Use [`get_group`](Self::get_group) to fetch a group's members.
+    pub fn list_groups(env: Env) -> Vec<String> {
+        Self::load_group_names(&env)
     }
 
     /// Set the contract-level [`JurisdictionMode`]. Issuer-only.
@@ -1053,6 +1337,29 @@ impl JurisdictionFlag {
         env.storage()
             .persistent()
             .extend_ttl(key, ttl_policy::TTL_THRESHOLD, ttl_policy::TTL_EXTEND_TO);
+    }
+
+    /// Load the index of defined group names, extending its TTL if present.
+    fn load_group_names(env: &Env) -> Vec<String> {
+        let key = DataKey::GroupNames;
+        match env.storage().persistent().get::<_, Vec<String>>(&key) {
+            Some(names) => {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+                names
+            }
+            None => Vec::new(env),
+        }
+    }
+
+    /// Persist the index of defined group names.
+    fn store_group_names(env: &Env, names: &Vec<String>) {
+        let key = DataKey::GroupNames;
+        env.storage().persistent().set(&key, names);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
     }
 
     /// Like `load_jurisdictions`, but returns no codes (and publishes
