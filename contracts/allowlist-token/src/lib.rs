@@ -83,10 +83,10 @@ contractmeta!(key = "source", val = env!("CARGO_PKG_REPOSITORY"));
 
 /// Extend a persistent allowlist entry when its remaining TTL drops below
 /// this many ledgers (~7 days at ~5s/ledger on mainnet).
-pub(crate) const ALLOWED_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+pub(crate) const ALLOWED_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD; // ~7 days
 
 /// Target remaining TTL after extension (~90 days at ~5s/ledger).
-pub(crate) const ALLOWED_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+pub(crate) const ALLOWED_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 /// Maximum number of addresses accepted by a batch allowlist operation.
 pub const MAX_BATCH_SIZE: u32 = 45;
@@ -98,9 +98,9 @@ pub const MAX_MERKLE_PROOF_LEN: u32 = 32;
 /// Instance-storage TTL policy: whenever the remaining instance TTL drops
 /// below [`INSTANCE_TTL_THRESHOLD`], it is bumped back up to
 /// [`INSTANCE_TTL_EXTEND_TO`]. Matches `compliance-aggregator`.
-pub const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
+pub const INSTANCE_TTL_THRESHOLD: u32 = ttl_policy::TTL_THRESHOLD; // ~7 days
 /// Target instance TTL after an extension.
-pub const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
+pub const INSTANCE_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 #[contracttype]
 #[derive(Clone)]
@@ -365,7 +365,7 @@ pub struct CheckResult {
 }
 
 /// Minimum upgrade review window, approximately one day at five seconds per ledger.
-pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
+pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = ttl_policy::MIN_UPGRADE_DELAY_LEDGERS;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -422,7 +422,7 @@ impl AllowlistToken {
     }
 
     /// Returns metadata about this contract instance.
-    pub fn metadata(env: Env) -> Result<Metadata, Error> {
+    pub fn get_metadata(env: Env) -> Result<Metadata, Error> {
         let admin: Address = env
             .storage()
             .instance()
@@ -435,6 +435,7 @@ impl AllowlistToken {
     }
 
     /// Return the configured admin address.
+    #[must_use = "admin lookup result must be checked"]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -758,7 +759,7 @@ impl AllowlistToken {
     /// Balances that change through any other path (for example direct transfers
     /// on the underlying token, or pre-existing balances from before deployment)
     /// are not reflected.
-    pub fn holder_count(env: Env) -> u32 {
+    pub fn get_holder_count(env: Env) -> u32 {
         Self::read_holder_count(&env)
     }
 
@@ -944,7 +945,7 @@ impl AllowlistToken {
         let state = UpgradeState {
             new_wasm: new_wasm.clone(),
             activated_at: u64::from(env.ledger().sequence())
-                .saturating_add(delay_ledgers as u64),
+                .saturating_add(u64::from(delay_ledgers)),
         };
         env.storage().instance().set(&DataKey::PendingUpgrade, &state);
         UpgradeProposed {
@@ -1000,7 +1001,7 @@ impl AllowlistToken {
     }
 
     /// Current on-chain schema version (see [`SCHEMA_VERSION`]).
-    pub fn schema_version(_env: Env) -> u32 {
+    pub fn get_schema_version(_env: Env) -> u32 {
         SCHEMA_VERSION
     }
 
@@ -1026,6 +1027,7 @@ impl AllowlistToken {
     ///
     /// Not affected by pause state — reads always succeed. Like `is_allowed`,
     /// it does not extend entry TTLs.
+    #[must_use = "batch allowlist check result must be checked"]
     pub fn is_allowed_batch(env: Env, addresses: Vec<Address>) -> Result<Vec<bool>, Error> {
         if addresses.len() > MAX_BATCH_SIZE {
             return Err(Error::BatchTooLarge);
@@ -1067,7 +1069,7 @@ impl AllowlistToken {
     /// listed leave it unchanged. Like `get_allowlist_entry`, it counts stored
     /// entries whether or not they have expired; use `is_allowed` for the
     /// effective status of one address.
-    pub fn allowlist_count(env: Env) -> u32 {
+    pub fn get_allowlist_count(env: Env) -> u32 {
         env.storage()
             .instance()
             .get(&DataKey::AllowlistCount)
@@ -1186,6 +1188,7 @@ impl AllowlistToken {
     /// `Err(AddressFrozen)` if either party is frozen. Returns `Ok(false)`
     /// without forwarding if either proof fails, emitting `Blocked`. Otherwise
     /// forwards the transfer to the underlying token and returns `Ok(true)`.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer_with_proof(
         env: Env,
         from: Address,
@@ -1225,7 +1228,7 @@ impl AllowlistToken {
     /// contract. Callers should read this once and refuse to call
     /// `is_compliant` if it does not match the version they were built
     /// against (see [`COMPLIANCE_CHECK_INTERFACE_VERSION`]).
-    pub fn interface_version(_env: Env) -> u32 {
+    pub fn get_interface_version(_env: Env) -> u32 {
         COMPLIANCE_CHECK_INTERFACE_VERSION
     }
 
@@ -1292,7 +1295,7 @@ impl AllowlistToken {
     /// - `propose_admin` / `accept_admin` / `transfer_admin` — to rotate a
     ///   compromised key.
     /// - `set_compliance_officer` / `revoke_compliance_officer`.
-    /// - Read-only functions (`is_allowed`, `is_paused`, `metadata`, …).
+    /// - Read-only functions (`is_allowed`, `is_paused`, `get_metadata`, …).
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
@@ -1330,6 +1333,7 @@ impl AllowlistToken {
     /// allowlisted, emitting a `Blocked` event for auditability. Checking an
     /// existing allowlist entry extends its TTL when it falls below the
     /// configured threshold.
+    #[must_use = "transfer outcome must be checked"]
     pub fn transfer(env: Env, from: Address, to: Address, amount: i128) -> Result<bool, Error> {
         Self::extend_instance_ttl(&env);
         if amount < 0 {
@@ -1368,7 +1372,9 @@ impl AllowlistToken {
         let (leaves, joins) =
             Self::holder_transition(&from, &to, amount, from_before, to_before);
         let count = Self::read_holder_count(&env);
-        let new_count = count.saturating_sub(leaves as u32).saturating_add(joins as u32);
+        let new_count = count
+            .saturating_sub(u32::from(leaves))
+            .saturating_add(u32::from(joins));
         if joins {
             if let Some(max) = Self::read_max_holders(&env) {
                 if new_count > max {
@@ -1400,7 +1406,7 @@ impl AllowlistToken {
     }
 
     fn require_configured_admin(env: &Env, admin: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        Self::extend_instance_ttl(env);
         let stored_admin: Address = env
             .storage()
             .instance()
@@ -1429,6 +1435,8 @@ impl AllowlistToken {
         }
         Err(Error::NotAuthorized)
     }
+
+    /// Returns whether `address` is currently frozen (internal helper).
 
     /// Stores `entry` for `address` and extends its TTL. `AllowlistCount` is
     /// incremented only when the address had no stored entry before, so
@@ -1461,7 +1469,7 @@ impl AllowlistToken {
             .instance()
             .get(&DataKey::AllowlistCount)
             .unwrap_or(0);
-        let updated = (i64::from(current) + delta).max(0) as u32;
+        let updated = u32::try_from((i64::from(current) + delta).max(0)).unwrap_or(u32::MAX);
         env.storage()
             .instance()
             .set(&DataKey::AllowlistCount, &updated);
@@ -1689,7 +1697,7 @@ impl AllowlistToken {
         let mut start = digits.len();
         loop {
             start -= 1;
-            digits[start] = b'0' + (value % 10) as u8;
+            digits[start] = b'0' + u8::try_from(value % 10).unwrap_or(0);
             value /= 10;
             if value == 0 {
                 break;

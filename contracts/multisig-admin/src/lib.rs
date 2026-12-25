@@ -66,9 +66,17 @@
 //!   `unpause` to govern this contract's own configuration.
 //!
 //! Read-only accessors (`get_signers`, `get_threshold`, `get_proposal`,
-//! `is_paused`) may be called by anyone, including off-chain tooling such as
-//! `tools/indexer` and other contracts deciding whether to trust this
-//! contract as an admin.
+//! `get_proposal_eta`, `get_execution_delay`, `get_signer_weight`,
+//! `get_total_weight`, `is_paused`) may be called by anyone, including
+//! off-chain tooling such as `tools/indexer` and other contracts deciding
+//! whether to trust this contract as an admin.
+//!
+//! ## View function naming
+//!
+//! Per the workspace convention documented in `CONTRIBUTING.md` (#987), every
+//! read-only accessor is prefixed with `get_` (e.g. `get_threshold`,
+//! `get_signers`). The only exception is boolean predicates, which use the
+//! `is_` prefix (`is_paused`). Mutating entrypoints never take a `get_` prefix.
 //!
 //! ## Composition with the other contracts in this repo
 //!
@@ -434,6 +442,7 @@ impl MultisigAdmin {
     }
 
     /// Get the details of a proposal (payload, expiry, current approvals).
+    #[must_use]
     pub fn get_proposal(
         env: soroban_sdk::Env,
         proposal_id: u64,

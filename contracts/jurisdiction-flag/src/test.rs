@@ -1058,6 +1058,49 @@ fn test_upgrade_timelock_requires_issuer_and_can_be_cancelled() {
 }
 
 #[test]
+fn test_all_upgrade_entry_points_reject_non_admin_callers() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = BytesN::from_array(&env, &[1; 32]);
+
+    // A pending upgrade exists so commit_upgrade would otherwise be reachable.
+    client.propose_upgrade(&issuer, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(
+        client.try_commit_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(
+        client.try_cancel_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    // The pending upgrade is untouched and the real issuer can still cancel it.
+    client.cancel_upgrade(&issuer);
+    assert_eq!(client.try_commit_upgrade(&issuer), Err(Ok(Error::UpgradeNotReady)));
+}
+
+#[test]
+fn test_initialize_rejects_reinitialization() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+    let attacker = Address::generate(&env);
+
+    assert_eq!(
+        client.try_initialize(&attacker),
+        Err(Ok(Error::AlreadyInitialized))
+    );
+    assert_eq!(client.get_issuer(), issuer);
+}
+
+#[test]
 fn test_transfer_issuer_emergency_rotation_clears_pending_proposal() {
     let env = Env::default();
     let (issuer, _contract_id, client) = setup(&env);
