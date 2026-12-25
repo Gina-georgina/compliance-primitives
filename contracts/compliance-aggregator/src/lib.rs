@@ -24,8 +24,17 @@
 //!   `pause`, `unpause`, and `upgrade`.
 //!   Every mutation requires the admin's auth.
 //! - **Off-chain tooling and auditors** call the read-only views
-//!   (`get_admin`, `get_config`, `get_checks_summary`, `is_paused`) and consume the
-//!   configuration events to reconstruct which checks were registered when.
+//!   (`get_admin`, `get_config`, `get_checks_summary`, `is_paused`,
+//!   `get_denylist_gate`, `get_jurisdiction_flag`, `get_circuit_breaker`,
+//!   `get_allowlist_token`) and consume the configuration events to
+//!   reconstruct which checks were registered when.
+//!
+//! ## View naming convention
+//!
+//! All read-only accessors are named `get_*` (e.g. `get_admin`,
+//! `get_denylist_gate`, `get_circuit_breaker`). The only exceptions are
+//! boolean predicates, which use the `is_*` prefix (`is_paused`). See
+//! `CONTRIBUTING.md` for the workspace-wide convention.
 //!
 //! ## Composition
 //!
@@ -254,18 +263,11 @@ pub trait AllowlistTokenInterface {
 /// (90 − 7), its state never becomes archived. Extending only below the
 /// threshold keeps the per-write rent cost to at most one bump per ~83 days.
 ///
-/// Extend the instance TTL when its remaining TTL drops below this many
-/// ledgers (~7 days at ~5s/ledger on mainnet).
-pub(crate) const INSTANCE_TTL_THRESHOLD: u32 = compliance_ttl::TTL_THRESHOLD; // ~7 days
-
-/// Target remaining instance TTL after extension (~90 days at ~5s/ledger).
-pub(crate) const INSTANCE_TTL_EXTEND_TO: u32 = compliance_ttl::TTL_EXTEND_TO; // ~90 days
-
 /// Bump the contract instance TTL (and therefore every instance-storage
-/// entry) according to the policy documented above. Called from every
+/// entry) according to the shared `ttl-policy` crate. Called from every
 /// storage write path.
 fn extend_instance_ttl(env: &Env) {
-    env.storage().instance().extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    ttl_policy::extend_instance_ttl(env);
 }
 
 // ---------------------------------------------------------------------------
@@ -644,40 +646,47 @@ impl ComplianceAggregator {
     /// Returns the configured admin address.
     ///
     /// Returns `Error::NotInitialized` if `initialize` has not been called.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)
     }
 
     /// Returns the currently registered `denylist-gate` address, if any.
-    pub fn denylist_gate(env: Env) -> Option<Address> {
+    pub fn get_denylist_gate(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::DenylistGate)
     }
 
     /// Returns the currently registered `jurisdiction-flag` address, if any.
-    pub fn jurisdiction_flag(env: Env) -> Option<Address> {
+    pub fn get_jurisdiction_flag(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::JurisdictionFlag)
     }
 
     /// Returns whether each check source is configured, in denylist,
     /// jurisdiction, circuit-breaker, allowlist order.
     pub fn get_checks_summary(env: Env) -> (bool, bool, bool, bool) {
-        let denylist_gate: Option<Address> = env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate);
+        let denylist_gate: Option<Address> =
+            env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate);
         let jurisdiction_flag: Option<Address> =
             env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag);
         let circuit_breaker: Option<Address> =
             env.storage().instance().get::<DataKey, Address>(&DataKey::CircuitBreaker);
         let allowlist_token: Option<Address> =
             env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken);
-        (denylist_gate.is_some(), jurisdiction_flag.is_some(), circuit_breaker.is_some(), allowlist_token.is_some())
+        (
+            denylist_gate.is_some(),
+            jurisdiction_flag.is_some(),
+            circuit_breaker.is_some(),
+            allowlist_token.is_some(),
+        )
     }
 
     /// Returns the currently registered `circuit-breaker` address, if any.
-    pub fn circuit_breaker(env: Env) -> Option<Address> {
+    pub fn get_circuit_breaker(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::CircuitBreaker)
     }
 
     /// Returns the currently registered `allowlist-token` address, if any.
-    pub fn allowlist_token(env: Env) -> Option<Address> {
+    pub fn get_allowlist_token(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::AllowlistToken)
     }
 
@@ -695,13 +704,12 @@ impl ComplianceAggregator {
     /// Evaluates the circuit-breaker check if one is configured. The result
     /// passes only while the breaker is not frozen.
     fn circuit_breaker_result(env: &Env) -> Result<Option<CheckResult>, Error> {
-        let breaker_addr: Address = match env
+        let Some(breaker_addr) = env
             .storage()
             .instance()
             .get::<DataKey, Address>(&DataKey::CircuitBreaker)
-        {
-            Some(addr) => addr,
-            None => return Ok(None),
+        else {
+            return Ok(None);
         };
         let frozen = CircuitBreakerClient::new(env, &breaker_addr).is_frozen();
         Ok(Some(CheckResult {
@@ -744,7 +752,11 @@ impl ComplianceAggregator {
     }
 
     /// Run the allowlist check for one address.
-    fn run_allowlist(env: &Env, allowlist: &Address, address: &Address) -> Result<CheckResult, Error> {
+    fn run_allowlist(
+        env: &Env,
+        allowlist: &Address,
+        address: &Address,
+    ) -> Result<CheckResult, Error> {
         let client = AllowlistTokenClient::new(env, allowlist);
         Self::verify_interface_version(client.interface_version())?;
         Ok(Self::check_result(CheckKind::Allowlist, client.is_allowed(address)))
@@ -777,6 +789,7 @@ impl ComplianceAggregator {
     /// - `checks` is the per-primitive result list in deterministic order.
     ///
     /// Returns `Error::NoChecksRegistered` if no check source is configured.
+    #[must_use]
     pub fn check_address(
         env: Env,
         address: Address,
@@ -797,21 +810,27 @@ impl ComplianceAggregator {
         }
 
         // -- denylist-gate check --
-        if let Some(gate) = env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate) {
+        if let Some(gate) =
+            env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate)
+        {
             let result = Self::run_denylist(&env, &gate, &address)?;
             all_passed = all_passed && result.passed;
             results.push_back(result);
         }
 
         // -- jurisdiction-flag check --
-        if let Some(flag) = env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag) {
+        if let Some(flag) =
+            env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag)
+        {
             let result = Self::run_jurisdiction(&env, &flag, &address, &allowed_jurisdictions)?;
             all_passed = all_passed && result.passed;
             results.push_back(result);
         }
 
         // -- allowlist-token check --
-        if let Some(allowlist) = env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken) {
+        if let Some(allowlist) =
+            env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken)
+        {
             let result = Self::run_allowlist(&env, &allowlist, &address)?;
             all_passed = all_passed && result.passed;
             results.push_back(result);
@@ -826,6 +845,7 @@ impl ComplianceAggregator {
 
     /// Detailed variant of `check_address` that returns a structured reason
     /// for each failed source while preserving the overall boolean result.
+    #[must_use]
     pub fn check_address_with_failures(
         env: Env,
         address: Address,
@@ -848,6 +868,7 @@ impl ComplianceAggregator {
     /// primitive calls, Soroban's host caches contract instance reads within
     /// the same transaction so repeated calls to the same gate or flag address
     /// re-use the already-loaded instance.
+    #[must_use]
     pub fn check_all(
         env: Env,
         addresses: Vec<Address>,
@@ -871,7 +892,11 @@ impl ComplianceAggregator {
         let allowlist_addr: Option<Address> =
             env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken);
 
-        if breaker.is_none() && gate_addr.is_none() && flag_addr.is_none() && allowlist_addr.is_none() {
+        if breaker.is_none()
+            && gate_addr.is_none()
+            && flag_addr.is_none()
+            && allowlist_addr.is_none()
+        {
             return Err(Error::NoChecksRegistered);
         }
 
@@ -897,7 +922,8 @@ impl ComplianceAggregator {
                 }
 
                 if let Some(ref flag) = flag_addr {
-                    let result = Self::run_jurisdiction(&env, flag, &address, &allowed_jurisdictions)?;
+                    let result =
+                        Self::run_jurisdiction(&env, flag, &address, &allowed_jurisdictions)?;
                     all_passed = all_passed && result.passed;
                     results.push_back(result);
                 }
@@ -917,6 +943,7 @@ impl ComplianceAggregator {
 
     /// Detailed variant of `check_all` that includes structured failure
     /// reasons while retaining the per-address boolean result.
+    #[must_use]
     pub fn check_all_with_failures(
         env: Env,
         addresses: Vec<Address>,
@@ -947,6 +974,7 @@ impl ComplianceAggregator {
     /// call fan-out) with `MAX_BATCH_SIZE`. Returns
     /// `Error::EmptyAddressList` for an empty input and
     /// `Error::BatchTooLarge` if `addresses.len() > MAX_BATCH_SIZE`.
+    #[must_use]
     pub fn batch_check(
         env: Env,
         addresses: Vec<Address>,
@@ -960,19 +988,25 @@ impl ComplianceAggregator {
         }
 
         let breaker: Option<CheckResult> = Self::circuit_breaker_result(&env)?;
-        let gate_addr: Option<Address> = env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate);
-        let flag_addr: Option<Address> = env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag);
+        let gate_addr: Option<Address> =
+            env.storage().instance().get::<DataKey, Address>(&DataKey::DenylistGate);
+        let flag_addr: Option<Address> =
+            env.storage().instance().get::<DataKey, Address>(&DataKey::JurisdictionFlag);
         let allowlist_addr: Option<Address> =
             env.storage().instance().get::<DataKey, Address>(&DataKey::AllowlistToken);
 
-        if breaker.is_none() && gate_addr.is_none() && flag_addr.is_none() && allowlist_addr.is_none() {
+        if breaker.is_none()
+            && gate_addr.is_none()
+            && flag_addr.is_none()
+            && allowlist_addr.is_none()
+        {
             return Err(Error::NoChecksRegistered);
         }
 
         let mut results: Vec<bool> = Vec::new(&env);
 
         for address in addresses.iter() {
-            let mut all_passed = breaker.as_ref().map_or(true, |result| result.passed);
+            let mut all_passed = breaker.as_ref().is_none_or(|result| result.passed);
 
             if all_passed {
                 if let Some(ref gate) = gate_addr {
@@ -1003,7 +1037,11 @@ impl ComplianceAggregator {
 
     fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
         admin.require_auth();
-        let stored: Address = env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)?;
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
         if stored != *admin {
             return Err(Error::NotAuthorized);
         }
