@@ -966,6 +966,107 @@ fn test_propose_upgrade_accepts_minimum_delay() {
     );
 }
 
+#[test]
+fn test_propose_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0; 32]);
+
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_cancel_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0; 32]);
+
+    client.propose_upgrade(&admin, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_cancel_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_execute_upgrade_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&env, &[0; 32]);
+
+    client.propose_upgrade(&admin, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS);
+    let start = env.ledger().sequence();
+    env.ledger()
+        .set_sequence_number(start + MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_execute_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_propose_admin_rejects_non_admin() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let proposed_admin = Address::generate(&env);
+
+    assert_eq!(
+        client.try_propose_admin(&impostor, &proposed_admin),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_cancel_admin_proposal_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let proposed_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed_admin);
+
+    assert_eq!(
+        client.try_cancel_admin_proposal(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_accept_admin_rejects_non_admin() {
+    let env = Env::default();
+    let (admin, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let proposed_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed_admin);
+
+    assert_eq!(
+        client.try_accept_admin(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_reinitialize_after_initialize_fails() {
+    let env = Env::default();
+    let (_admin, _contract_id, client) = setup(&env);
+    let other_admin = Address::generate(&env);
+
+    assert_eq!(
+        client.try_initialize(&other_admin),
+        Err(Ok(Error::AlreadyInitialized))
+    );
+}
+
 
 // ---------------------------------------------------------------------------
 // Pending signer approvals (#577) and instance TTL (#582)

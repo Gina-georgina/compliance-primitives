@@ -73,6 +73,17 @@
 //!   `1 <= n <= signers.len()` (`InvalidThreshold`), and a `ThresholdChanged`
 //!   event is emitted. The threshold can therefore be raised or lowered, e.g. a
 //!   3-of-3 set can lower to 2-of-3 and then remove a lost key.
+//!
+//! # View function naming
+//!
+//! Read-only accessors follow the `get_*` convention documented in
+//! `CONTRIBUTING.md` (issue #987): `get_admin`, `get_compliance_officer`,
+//! `get_audit_log`, `get_pending_admin`, `get_pending_upgrade`,
+//! `get_denylist_entry`, `get_denylist_count`, `get_signers`,
+//! `get_pending_approvals`. Predicate-style reads (`check`, `is_paused`,
+//! `is_denylisted`, `is_compliant`, `is_denylisted_batch`) and version
+//! accessors (`schema_version`, `interface_version`) keep their idiomatic
+//! names.
 #![no_std]
 
 #[cfg(test)]
@@ -151,7 +162,7 @@ pub struct UpgradeState {
 /// **Migration.** Entries written before this struct existed are stored as a
 /// bare `true` flag and have no `DenyEntry`. They remain denylisted (`check`
 /// still reports them), but `get_denylist_entry` returns `None` for them and
-/// they are not included in `denylist_count`. To give such an entry metadata
+/// they are not included in `get_denylist_count`. To give such an entry metadata
 /// and count it, re-add it with `add_to_denylist`; that writes a `DenyEntry`
 /// and drops the legacy flag.
 #[contracttype]
@@ -240,7 +251,7 @@ pub struct PendingApproval {
 /// first approval (~7 days at 5s per ledger). Once expired, collected
 /// approvals no longer count towards the threshold and the next approval
 /// starts a fresh proposal.
-pub const APPROVAL_TTL_LEDGERS: u32 = 120_960;
+pub const APPROVAL_TTL_LEDGERS: u32 = compliance_ttl::APPROVAL_TTL_LEDGERS;
 
 /// An action that needs `threshold` distinct signer approvals to apply.
 #[contracttype]
@@ -260,7 +271,6 @@ pub enum SignerAction {
 
 #[contractclient(name = "AuditLogClient")]
 pub trait AuditLogInterface {
-
     fn record(env: Env, source: Address, kind: Symbol, subject: Address, detail: String);
 }
 
@@ -496,6 +506,7 @@ impl DenylistGate {
     }
 
     /// Return the configured admin address.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -510,7 +521,9 @@ impl DenylistGate {
         officer: Address,
     ) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
-        env.storage().instance().set(&DataKey::ComplianceOfficer, &officer);
+        env.storage()
+            .instance()
+            .set(&DataKey::ComplianceOfficer, &officer);
         ComplianceOfficerSet {
             officer: officer.clone(),
         }
@@ -550,9 +563,15 @@ impl DenylistGate {
 
     /// Propose a new admin. The current admin remains active until the
     /// proposed admin calls `accept_admin`. Replaces any earlier proposal.
-    pub fn propose_admin(env: Env, current_admin: Address, new_admin: Address) -> Result<(), Error> {
+    pub fn propose_admin(
+        env: Env,
+        current_admin: Address,
+        new_admin: Address,
+    ) -> Result<(), Error> {
         Self::require_admin(&env, &current_admin)?;
-        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
         AdminProposed {
             current: current_admin,
             proposed: new_admin,
@@ -580,7 +599,11 @@ impl DenylistGate {
             .ok_or(Error::NotInitialized)?;
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.storage().instance().remove(&DataKey::PendingAdmin);
-        AdminTransferred { old_admin, new_admin }.publish(&env);
+        AdminTransferred {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -666,7 +689,7 @@ impl DenylistGate {
         let state = UpgradeState {
             new_wasm: new_wasm.clone(),
             activated_at: u64::from(env.ledger().sequence())
-                .saturating_add(delay_ledgers as u64),
+                .saturating_add(u64::from(delay_ledgers)),
         };
         env.storage().instance().set(&DataKey::PendingUpgrade, &state);
         UpgradeProposed {
@@ -820,7 +843,7 @@ impl DenylistGate {
     /// address that is already denylisted replaces its expiry.
     ///
     /// Expired entries are not removed from storage, so they still count in
-    /// `denylist_count` until `remove_from_denylist` is called for them.
+    /// `get_denylist_count` until `remove_from_denylist` is called for them.
     pub fn add_to_denylist_until(
         env: Env,
         admin: Address,
@@ -916,9 +939,6 @@ impl DenylistGate {
         expires_at_ledger: Option<u32>,
         source: Option<Symbol>,
     ) -> Result<(), Error> {
-        const MAX_TTL: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO;
-        const THRESHOLD: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD;
-
         Self::reject_if_paused(env)?;
         Self::require_compliance_authority(env, admin)?;
         if let Some(until) = expires_at_ledger {
@@ -933,9 +953,11 @@ impl DenylistGate {
         match &source {
             Some(src) => {
                 env.storage().persistent().set(&source_key, src);
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&source_key, THRESHOLD, MAX_TTL);
+                env.storage().persistent().extend_ttl(
+                    &source_key,
+                    compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD,
+                    compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO,
+                );
             }
             None => env.storage().persistent().remove(&source_key),
         }

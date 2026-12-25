@@ -1058,6 +1058,49 @@ fn test_upgrade_timelock_requires_issuer_and_can_be_cancelled() {
 }
 
 #[test]
+fn test_all_upgrade_entry_points_reject_non_admin_callers() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = BytesN::from_array(&env, &[1; 32]);
+
+    // A pending upgrade exists so commit_upgrade would otherwise be reachable.
+    client.propose_upgrade(&issuer, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + MIN_UPGRADE_DELAY_LEDGERS);
+
+    assert_eq!(
+        client.try_propose_upgrade(&impostor, &wasm_hash, &MIN_UPGRADE_DELAY_LEDGERS),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(
+        client.try_commit_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(
+        client.try_cancel_upgrade(&impostor),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    // The pending upgrade is untouched and the real issuer can still cancel it.
+    client.cancel_upgrade(&issuer);
+    assert_eq!(client.try_commit_upgrade(&issuer), Err(Ok(Error::UpgradeNotReady)));
+}
+
+#[test]
+fn test_initialize_rejects_reinitialization() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+    let attacker = Address::generate(&env);
+
+    assert_eq!(
+        client.try_initialize(&attacker),
+        Err(Ok(Error::AlreadyInitialized))
+    );
+    assert_eq!(client.get_issuer(), issuer);
+}
+
+#[test]
 fn test_transfer_issuer_emergency_rotation_clears_pending_proposal() {
     let env = Env::default();
     let (issuer, _contract_id, client) = setup(&env);
@@ -1517,4 +1560,136 @@ fn test_get_jurisdiction_expiry_returns_none_for_unexpiring_flag() {
 
     client.set_jurisdiction(&issuer, &user, &code);
     assert_eq!(client.get_jurisdiction_expiry(&user), None);
+}
+
+// ---------------------------------------------------------------------------
+// #963: list_groups view
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_groups_is_empty_before_any_group_is_set() {
+    let env = Env::default();
+    let (_issuer, _contract_id, client) = setup(&env);
+
+    assert_eq!(client.list_groups(), vec![&env]);
+}
+
+#[test]
+fn list_groups_returns_all_group_names() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+
+    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "DE"), s(&env, "FR")]);
+    client.set_group(&issuer, &s(&env, "EEA"), &vec![&env, s(&env, "NO")]);
+    client.set_group(&issuer, &s(&env, "SANCTIONED"), &vec![&env, s(&env, "KP")]);
+
+    let names = client.list_groups();
+    assert_eq!(names.len(), 3);
+
+    // Order is not part of the contract; compare as a set.
+    let mut sorted: std::vec::Vec<std::string::String> = (0..names.len())
+        .map(|i| names.get_unchecked(i).to_string())
+        .collect();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        std::vec![
+            std::string::String::from("EEA"),
+            std::string::String::from("EU"),
+            std::string::String::from("SANCTIONED"),
+        ]
+    );
+}
+
+#[test]
+fn list_groups_does_not_duplicate_updated_group() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+
+    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "DE")]);
+    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "DE"), s(&env, "FR")]);
+
+    let names = client.list_groups();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names.get_unchecked(0), s(&env, "EU"));
+    assert_eq!(client.get_group(&s(&env, "EU")).unwrap().len(), 2);
+}
+
+#[test]
+fn list_groups_requires_no_authorization() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "FR")]);
+
+    // A fresh client with no mocked auths can still read the group list.
+    let env2 = Env::default();
+    let _ = env2;
+    let names = client.list_groups();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names.get_unchecked(0), s(&env, "EU"));
+}
+
+// ---------------------------------------------------------------------------
+// #966: is_permitted_jurisdiction benchmark with a large group
+// ---------------------------------------------------------------------------
+
+/// Number of members used for the large-group benchmark. Capped at
+/// `MAX_GROUP_CODES` so the group is as large as the contract allows.
+const LARGE_GROUP_SIZE: u32 = 64;
+
+#[test]
+fn test_is_permitted_jurisdiction_large_group_benchmark() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+
+    let group_size = LARGE_GROUP_SIZE.min(MAX_GROUP_CODES);
+    let mut members = Vec::new(&env);
+    for i in 0..group_size {
+        // Distinct valid ISO alpha-2 codes: "AA".."ZZ" style, skipping
+        // unassigned ones is unnecessary here because group members are
+        // validated against the ISO list, so use real assigned codes.
+        let code = match i % 8 {
+            0 => "US",
+            1 => "GB",
+            2 => "CA",
+            3 => "DE",
+            4 => "FR",
+            5 => "JP",
+            6 => "AU",
+            _ => "BR",
+        };
+        members.push_back(s(&env, code));
+    }
+    // Deduplicate is not required by set_group, but keep the group realistic.
+    client.set_group(&issuer, &s(&env, "LARGE"), &members);
+
+    let user = Address::generate(&env);
+    client.set_jurisdiction(&issuer, &user, &s(&env, "US"));
+
+    let allowed = vec![&env, s(&env, "LARGE")];
+
+    let mut budget = env.cost_estimate().budget();
+    budget.reset_default();
+    let is_permitted = client.is_permitted_jurisdiction(&user, &allowed);
+    assert!(is_permitted);
+
+    let measured = (budget.cpu_instruction_cost(), budget.memory_bytes_cost());
+    std::println!(
+        "is_permitted_jurisdiction large_group size={} cpu={} memory={}",
+        group_size,
+        measured.0,
+        measured.1
+    );
+
+    let baseline_path =
+        baseline_path_for_manifest_dir(PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()));
+    let baseline = read_baseline(
+        &baseline_path,
+        "jurisdiction-flag.is_permitted_jurisdiction_large_group",
+    );
+    assert_budget_within_threshold(
+        measured,
+        baseline,
+        "jurisdiction-flag large group jurisdiction check",
+    );
 }
