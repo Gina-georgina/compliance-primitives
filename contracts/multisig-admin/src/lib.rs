@@ -1279,6 +1279,7 @@ impl MultisigAdmin {
     }
 
     /// Get the details of a proposal (payload, expiry, current approvals).
+    #[must_use]
     pub fn get_proposal(
         env: Env,
         proposal_id: u64,
@@ -1297,6 +1298,7 @@ impl MultisigAdmin {
     }
 
     /// Return the execution timelock ETA ledger sequence for a proposal (0 if not locked).
+    #[must_use]
     pub fn get_proposal_eta(env: Env, proposal_id: u64) -> Result<u32, Error> {
         let proposal: Proposal = env
             .storage()

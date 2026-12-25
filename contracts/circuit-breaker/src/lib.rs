@@ -398,6 +398,7 @@ impl CircuitBreaker {
     /// Returns `Ok(true)` if `scope` is frozen, either directly via
     /// `freeze_scope` or because the global freeze (permanent or timed) is
     /// active. Returns `Err(Error::NotInitialized)` before `initialize`.
+    #[must_use]
     pub fn is_frozen_scope(env: Env, scope: Symbol) -> Result<bool, Error> {
         if Self::is_frozen(env.clone())? {
             return Ok(true);
@@ -450,6 +451,7 @@ impl CircuitBreaker {
     /// but uninitialized contract would see `is_frozen == false` and happily
     /// allow all transfers even though no legitimate admin had ever set the
     /// breaker up.
+    #[must_use]
     pub fn is_frozen(env: Env) -> Result<bool, Error> {
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::NotInitialized);
@@ -463,6 +465,7 @@ impl CircuitBreaker {
     ///
     /// Returns `Err(Error::NotInitialized)` if the contract has never been
     /// initialized.
+    #[must_use]
     pub fn frozen_since(env: Env) -> Result<Option<u32>, Error> {
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::NotInitialized);
@@ -488,6 +491,7 @@ impl CircuitBreaker {
     /// already lapsed, or if an untimed `freeze` is active, since that one
     /// only ends with `unfreeze`. Returns `Err(Error::NotInitialized)` before
     /// `initialize`.
+    #[must_use]
     pub fn frozen_until(env: Env) -> Result<Option<u64>, Error> {
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::NotInitialized);
@@ -502,6 +506,7 @@ impl CircuitBreaker {
 
     /// Returns the current admin address, or `Err(Error::NotInitialized)` if
     /// the contract has not yet been initialized.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)
     }
@@ -716,6 +721,7 @@ impl CircuitBreaker {
 
     /// Returns metadata about this contract instance, including version and
     /// admin address.
+    #[must_use]
     pub fn metadata(env: Env) -> Result<Metadata, Error> {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)?;
         Ok(Metadata { version: String::from_str(&env, env!("CARGO_PKG_VERSION")), admin })

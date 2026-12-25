@@ -479,6 +479,7 @@ impl DenylistGate {
     }
 
     /// Return the configured admin address.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -968,6 +969,7 @@ impl DenylistGate {
     /// `BatchTooLarge` if more than `MAX_BATCH_SIZE` addresses are passed.
     ///
     /// **Not** affected by pause state — reads always succeed.
+    #[must_use]
     pub fn is_denylisted_batch(env: Env, addresses: Vec<Address>) -> Result<Vec<bool>, Error> {
         if addresses.len() > MAX_BATCH_SIZE {
             return Err(Error::BatchTooLarge);
@@ -985,6 +987,7 @@ impl DenylistGate {
     /// Returns `Ok(())` if neither address is denylisted, otherwise
     /// [`Error::SenderDenied`] (checked first) or [`Error::ReceiverDenied`].
     /// **Not** affected by pause state.
+    #[must_use]
     pub fn check_pair(env: Env, from: Address, to: Address) -> Result<(), Error> {
         if !Self::check(env.clone(), from) {
             return Err(Error::SenderDenied);

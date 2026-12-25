@@ -344,6 +344,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the configured issuer address.
+    #[must_use]
     pub fn get_issuer(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -689,6 +690,7 @@ impl JurisdictionFlag {
     }
 
     /// Return whether a permitted country implies its subdivisions.
+    #[must_use]
     pub fn get_subdivision_inheritance(env: Env) -> bool {
         !env.storage()
             .instance()
@@ -714,6 +716,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the configured per-address cooldown in ledgers (`0` = none).
+    #[must_use]
     pub fn get_jurisdiction_cooldown(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -812,6 +815,7 @@ impl JurisdictionFlag {
     /// Return all jurisdiction codes attached to `address`.
     ///
     /// Returns an empty list once the address's `valid_until` has passed.
+    #[must_use]
     pub fn list_jurisdictions(env: Env, address: Address) -> Vec<String> {
         Self::load_active_jurisdictions(&env, &address)
     }
@@ -851,6 +855,7 @@ impl JurisdictionFlag {
     ///
     /// Returns `None` if the flag has a `valid_until` that is strictly less
     /// than the current ledger sequence, publishing `JurisdictionExpired`.
+    #[must_use]
     pub fn get_jurisdiction(env: Env, address: Address) -> Option<String> {
         Self::load_active_jurisdictions(&env, &address).iter().next()
     }
@@ -862,6 +867,7 @@ impl JurisdictionFlag {
     /// expire and addresses with no flag at all. The expiry is returned even
     /// after it has passed, so integrators can compare it with the current
     /// ledger to warn users before a flag lapses. Does not publish events.
+    #[must_use]
     pub fn get_jurisdiction_expiry(env: Env, address: Address) -> Option<u32> {
         env.storage().persistent().get(&DataKey::ValidUntil(address))
     }
@@ -881,6 +887,7 @@ impl JurisdictionFlag {
     /// code and none of them match the list.
     ///
     /// Returns `Err(Error::EmptyAllowedCodes)` if the `allowed_codes` list is empty.
+    #[must_use]
     pub fn is_permitted_jurisdiction(
         env: Env,
         address: Address,
@@ -951,6 +958,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the member codes of group `name`, if defined.
+    #[must_use]
     pub fn get_group(env: Env, name: String) -> Option<Vec<String>> {
         env.storage().persistent().get(&DataKey::Group(name))
     }
@@ -965,6 +973,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the current [`JurisdictionMode`] (default `AllowList`).
+    #[must_use]
     pub fn get_mode(env: Env) -> JurisdictionMode {
         env.storage()
             .instance()
@@ -977,6 +986,7 @@ impl JurisdictionFlag {
     /// Callers must verify this matches the interface version they were built
     /// against before calling [`is_compliant`](Self::is_compliant); a mismatch
     /// means the return type or reason codes may have changed.
+    #[must_use]
     pub fn interface_version(_env: Env) -> u32 {
         COMPLIANCE_CHECK_INTERFACE_VERSION
     }
@@ -1001,6 +1011,7 @@ impl JurisdictionFlag {
     /// "has this address been assigned a jurisdiction at all".
     ///
     /// Not affected by pause state — reads always succeed.
+    #[must_use]
     pub fn is_compliant(env: Env, address: Address) -> CheckResult {
         if Self::get_jurisdiction(env, address).is_some() {
             CheckResult {

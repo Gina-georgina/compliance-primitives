@@ -407,6 +407,7 @@ impl AuditLog {
     }
 
     /// Return the stored admin address.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -876,6 +877,7 @@ impl AuditLog {
     /// reaches the current entry count. `limit` must not exceed
     /// [`MAX_PAGE_SIZE`] — callers that need more entries should page
     /// through with successive calls.
+    #[must_use]
     pub fn list_entries(env: Env, start: u64, limit: u32) -> Result<Vec<LogEntry>, Error> {
         if limit > MAX_PAGE_SIZE {
             return Err(Error::PageTooLarge);
@@ -922,6 +924,7 @@ impl AuditLog {
     /// tracking was added are never returned. When a range holds more than
     /// `limit` entries, locate its first index with `get_entry_timestamp` and
     /// page through `list_entries`.
+    #[must_use]
     pub fn list_entries_in_range(
         env: Env,
         from_ts: u64,
@@ -976,6 +979,7 @@ impl AuditLog {
     }
 
     /// Return a paginated list of entries associated with `actor` (as source or subject).
+    #[must_use]
     pub fn list_entries_by_actor(
         env: Env,
         actor: Address,
@@ -1009,6 +1013,7 @@ impl AuditLog {
     }
 
     /// Return a paginated list of entries associated with `action` (kind).
+    #[must_use]
     pub fn list_entries_by_action(
         env: Env,
         action: Symbol,
@@ -1047,6 +1052,7 @@ impl AuditLog {
 
     /// Verifies the cryptographic integrity of the log hash chain starting at `start`
     /// for up to `limit` entries. Returns true if all checked hashes and prev_hashes match.
+    #[must_use]
     pub fn verify_chain(env: Env, start: u64, limit: u32) -> Result<bool, Error> {
         if limit > MAX_PAGE_SIZE {
             return Err(Error::PageTooLarge);

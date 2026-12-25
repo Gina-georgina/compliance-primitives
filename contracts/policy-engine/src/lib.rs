@@ -1019,6 +1019,7 @@ impl PolicyEngine {
     ///     panic!("transfer blocked by policy");
     /// }
     /// ```
+    #[must_use]
     pub fn evaluate(env: Env, from: Address, to: Address) -> Result<bool, Error> {
         let name = Self::default_policy_name(&env)?;
         let policy = Self::load_policy(&env, &name)?;
@@ -1028,6 +1029,7 @@ impl PolicyEngine {
 
     /// Like `evaluate`, but for the named policy `name`. Returns
     /// `Err(Error::PolicyNotFound)` if no such policy exists.
+    #[must_use]
     pub fn evaluate_policy(
         env: Env,
         name: Symbol,
@@ -1046,6 +1048,7 @@ impl PolicyEngine {
     ///
     /// No current [`CheckKind`] is amount-aware, so a valid amount does not
     /// change the decision: the result is the same as `evaluate_policy`.
+    #[must_use]
     pub fn evaluate_with_amount(
         env: Env,
         name: Symbol,
@@ -1062,6 +1065,7 @@ impl PolicyEngine {
     /// Evaluate the current policy for multiple address pairs (transfers) in a single call.
     ///
     /// Returns a `Vec<bool>` containing the pass/fail status for each pair in the same order.
+    #[must_use]
     pub fn batch_evaluate(env: Env, pairs: Vec<AddressPair>) -> Result<Vec<bool>, Error> {
         let name = Self::default_policy_name(&env)?;
         let policy = Self::load_policy(&env, &name)?;
@@ -1092,6 +1096,7 @@ impl PolicyEngine {
     /// short-circuit (if configured) is still respected and produces
     /// `Ok((false, None))` — no index is surfaced in that case because the
     /// freeze is a system-wide condition rather than a per-check failure.
+    #[must_use]
     pub fn evaluate_verbose(
         env: Env,
         from: Address,
@@ -1104,6 +1109,7 @@ impl PolicyEngine {
     }
 
     /// Like `evaluate_verbose`, but against the named policy `name`.
+    #[must_use]
     pub fn evaluate_policy_verbose(
         env: Env,
         name: Symbol,
@@ -1125,6 +1131,7 @@ impl PolicyEngine {
     ///
     /// Each check still makes its usual cross-contract call to the contract it
     /// targets. The read-only guarantee covers this contract only.
+    #[must_use]
     pub fn evaluate_dry_run(env: Env, from: Address, to: Address) -> Result<DryRunResult, Error> {
         let name = Self::default_policy_name(&env)?;
         let policy = Self::load_policy(&env, &name)?;
@@ -1300,6 +1307,7 @@ impl PolicyEngine {
     /// UI), because it avoids deserializing and returning the entire
     /// `Vec<CheckKind>` — especially important as the list grows toward
     /// `MAX_CHECKS`.
+    #[must_use]
     pub fn get_check(env: Env, index: u32) -> Result<CheckKind, Error> {
         let name = Self::default_policy_name(&env)?;
         let policy = Self::load_policy(&env, &name)?;
@@ -1312,6 +1320,7 @@ impl PolicyEngine {
     /// Useful for off-chain tooling, UIs, and other contracts that need to
     /// verify who controls this policy-engine instance without having to
     /// replay the initialization transaction.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
@@ -1331,6 +1340,7 @@ impl PolicyEngine {
     }
 
     /// Returns the current combination operator of the default policy.
+    #[must_use]
     pub fn get_op(env: Env) -> Result<CombineOp, Error> {
         let name = Self::default_policy_name(&env)?;
         let policy = Self::load_policy(&env, &name)?;
@@ -1351,6 +1361,7 @@ impl PolicyEngine {
     ///
     /// Returns `Err(Error::NotInitialized)` if the contract has not yet been
     /// initialized.
+    #[must_use]
     pub fn get_policy(env: Env, name: Symbol) -> Result<PolicyNode, Error> {
         let policy = Self::load_policy(&env, &name)?;
         Ok(PolicyNode {
@@ -1404,6 +1415,7 @@ impl PolicyEngine {
     /// denylist entry) are not reflected either, so the version is safe for
     /// caching policy configuration but not evaluation results. Removing and
     /// recreating a policy under the same name resets its version to 1.
+    #[must_use]
     pub fn get_policy_version(env: Env, name: Symbol) -> Result<u32, Error> {
         let policy = Self::load_policy(&env, &name)?;
         Ok(policy.policy_version)

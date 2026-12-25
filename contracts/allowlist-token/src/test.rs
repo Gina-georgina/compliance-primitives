@@ -1213,6 +1213,130 @@ fn test_pause_and_unpause_reject_non_admin() {
     assert!(client.is_paused());
 }
 
+/// Comprehensive check that every state-changing function respects pause.
+/// Prevents regressions like batch removal bypassing pause checks.
+#[test]
+fn test_all_state_changing_functions_respect_pause() {
+    let env = Env::default();
+    let (admin, token_id, _contract_id, client) = setup(&env);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+
+    // Set up preconditions
+    client.add_to_allowlist(&admin, &alice, &None);
+    client.add_to_allowlist(&admin, &bob, &None);
+    let signing_key = delegated_signing_key();
+    let pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
+    client.set_delegated_admin_key(&admin, &pubkey);
+    let token = MockTokenClient::new(&env, &token_id);
+    token.mint(&alice, &100);
+
+    // Pause the contract
+    client.pause(&admin);
+
+    // Test each state-changing operation that MUST be blocked by pause
+
+    // transfer
+    assert_eq!(
+        client.try_transfer(&alice, &bob, &10),
+        Err(Ok(Error::ContractPaused)),
+        "transfer should be blocked by pause"
+    );
+
+    // add_to_allowlist
+    assert_eq!(
+        client.try_add_to_allowlist(&admin, &Address::generate(&env), &None),
+        Err(Ok(Error::ContractPaused)),
+        "add_to_allowlist should be blocked by pause"
+    );
+
+    // add_to_allowlist_until
+    assert_eq!(
+        client.try_add_to_allowlist_until(&admin, &Address::generate(&env), &(env.ledger().sequence() + 100)),
+        Err(Ok(Error::ContractPaused)),
+        "add_to_allowlist_until should be blocked by pause"
+    );
+
+    // add_multiple_to_allowlist
+    assert_eq!(
+        client.try_add_multiple_to_allowlist(&admin, &vec![&env, Address::generate(&env)], &None),
+        Err(Ok(Error::ContractPaused)),
+        "add_multiple_to_allowlist should be blocked by pause"
+    );
+
+    // add_to_allowlist_delegated
+    {
+        let target = Address::generate(&env);
+        let expiry = env.ledger().timestamp() + 60;
+        let sig = sign_delegated_action(&env, &signing_key, &target, 1, expiry);
+        assert_eq!(
+            client.try_add_to_allowlist_delegated(&admin, &target, &1u64, &expiry, &default_valid_until(&env), &sig),
+            Err(Ok(Error::ContractPaused)),
+            "add_to_allowlist_delegated should be blocked by pause"
+        );
+    }
+
+    // remove_from_allowlist
+    assert_eq!(
+        client.try_remove_from_allowlist(&admin, &alice),
+        Err(Ok(Error::ContractPaused)),
+        "remove_from_allowlist should be blocked by pause"
+    );
+
+    // remove_multiple_from_allowlist
+    assert_eq!(
+        client.try_remove_multiple_from_allowlist(&admin, &vec![&env, alice.clone()]),
+        Err(Ok(Error::ContractPaused)),
+        "remove_multiple_from_allowlist should be blocked by pause"
+    );
+
+    // freeze
+    assert_eq!(
+        client.try_freeze(&admin, &alice),
+        Err(Ok(Error::ContractPaused)),
+        "freeze should be blocked by pause"
+    );
+
+    // unfreeze
+    assert_eq!(
+        client.try_unfreeze(&admin, &alice),
+        Err(Ok(Error::ContractPaused)),
+        "unfreeze should be blocked by pause"
+    );
+
+    // set_allowlist_root
+    assert_eq!(
+        client.try_set_allowlist_root(&admin, &BytesN::from_array(&env, &[0; 32])),
+        Err(Ok(Error::ContractPaused)),
+        "set_allowlist_root should be blocked by pause"
+    );
+
+    // transfer_with_proof
+    {
+        let proof = vec![&env];
+        assert_eq!(
+            client.try_transfer_with_proof(&alice, &bob, &10, &proof, &proof),
+            Err(Ok(Error::ContractPaused)),
+            "transfer_with_proof should be blocked by pause"
+        );
+    }
+
+    // Verify critical operations that MUST work during pause (incident recovery)
+    client.unpause(&admin); // Must be able to unpause
+    client.pause(&admin);
+
+    let new_admin = Address::generate(&env);
+    client.propose_admin(&admin, &new_admin); // Admin rotation must work
+    client.accept_admin(&new_admin); // Accept must work
+
+    let officer = Address::generate(&env);
+    client.set_compliance_officer(&new_admin, &officer); // Officer management must work
+    client.revoke_compliance_officer(&new_admin); // Officer revocation must work
+
+    // Clawback must work for legally mandated recoveries
+    client.clawback(&new_admin, &alice, &10);
+}
+
 // ─── get_delegated_nonce (#359) ──────────────────────────────────────────────
 
 #[test]

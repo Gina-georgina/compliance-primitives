@@ -412,6 +412,27 @@ fn test_pause_until_expires_automatically() {
 }
 
 #[test]
+fn test_pause_until_expiry_boundary_timestamp() {
+    let env = Env::default();
+    let t = 1_700_000_000u64;
+    env.ledger().set_timestamp(t);
+    let id = env.register(Harness, ());
+    let client = HarnessClient::new(&env, &id);
+
+    client.pause_until(&(t + 600));
+
+    // One second before the boundary the contract is still paused.
+    env.ledger().set_timestamp(t + 599);
+    assert!(client.is_paused());
+    assert!(client.check_paused());
+
+    // Exactly at the boundary timestamp the pause must have expired.
+    env.ledger().set_timestamp(t + 600);
+    assert!(!client.is_paused());
+    assert!(client.check_not_paused());
+}
+
+#[test]
 fn test_pause_until_in_the_past_is_a_noop() {
     let env = Env::default();
     env.ledger().set_timestamp(1_700_000_000);
@@ -608,6 +629,27 @@ fn test_admin_can_clear_pauser() {
 
     client.clear_pauser(&admin);
     assert!(client.get_pauser().is_none());
+}
+
+#[test]
+fn test_clear_pauser_revokes_role() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register(Harness, ());
+    let client = HarnessClient::new(&env, &id);
+
+    let admin = Address::generate(&env);
+    let pauser = Address::generate(&env);
+
+    client.set_pauser(&admin, &pauser);
+    assert_eq!(client.get_pauser(), Some(pauser.clone()));
+
+    client.clear_pauser(&admin);
+    assert!(client.get_pauser().is_none());
+
+    // The revoked address must no longer be able to pause.
+    let result = client.try_pause_as_pauser(&pauser);
+    assert!(result.is_err());
 }
 
 #[test]

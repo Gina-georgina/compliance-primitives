@@ -637,6 +637,7 @@ impl ComplianceAggregator {
     /// Returns the configured admin address.
     ///
     /// Returns `Error::NotInitialized` if `initialize` has not been called.
+    #[must_use]
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)
     }
@@ -770,6 +771,7 @@ impl ComplianceAggregator {
     /// - `checks` is the per-primitive result list in deterministic order.
     ///
     /// Returns `Error::NoChecksRegistered` if no check source is configured.
+    #[must_use]
     pub fn check_address(
         env: Env,
         address: Address,
@@ -819,6 +821,7 @@ impl ComplianceAggregator {
 
     /// Detailed variant of `check_address` that returns a structured reason
     /// for each failed source while preserving the overall boolean result.
+    #[must_use]
     pub fn check_address_with_failures(
         env: Env,
         address: Address,
@@ -841,6 +844,7 @@ impl ComplianceAggregator {
     /// primitive calls, Soroban's host caches contract instance reads within
     /// the same transaction so repeated calls to the same gate or flag address
     /// re-use the already-loaded instance.
+    #[must_use]
     pub fn check_all(
         env: Env,
         addresses: Vec<Address>,
@@ -910,6 +914,7 @@ impl ComplianceAggregator {
 
     /// Detailed variant of `check_all` that includes structured failure
     /// reasons while retaining the per-address boolean result.
+    #[must_use]
     pub fn check_all_with_failures(
         env: Env,
         addresses: Vec<Address>,
@@ -940,6 +945,7 @@ impl ComplianceAggregator {
     /// call fan-out) with `MAX_BATCH_SIZE`. Returns
     /// `Error::EmptyAddressList` for an empty input and
     /// `Error::BatchTooLarge` if `addresses.len() > MAX_BATCH_SIZE`.
+    #[must_use]
     pub fn batch_check(
         env: Env,
         addresses: Vec<Address>,
