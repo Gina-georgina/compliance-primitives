@@ -2,6 +2,7 @@ use crate::{
     is_paused, pause, pause_with_reason, paused_since, pause_reason, require_not_paused,
     require_paused, unpause, PauserChanged, PAUSER_CHANGED,
 };
+use compliance_test_utils::{new_env, new_env_with_auths};
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
 use soroban_sdk::{contract, contractimpl, vec, Address, Env, IntoVal, String, Symbol};
 
@@ -145,7 +146,7 @@ impl Harness {
 
 #[test]
 fn test_is_paused_default_is_false() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
     assert!(!client.is_paused());
@@ -155,7 +156,7 @@ fn test_is_paused_default_is_false() {
 
 #[test]
 fn test_pause_sets_flag() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -166,7 +167,7 @@ fn test_pause_sets_flag() {
 
 #[test]
 fn test_pause_is_idempotent() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -179,7 +180,7 @@ fn test_pause_is_idempotent() {
 
 #[test]
 fn test_unpause_clears_flag() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -192,7 +193,7 @@ fn test_unpause_clears_flag() {
 
 #[test]
 fn test_unpause_when_not_paused_is_noop() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -203,7 +204,7 @@ fn test_unpause_when_not_paused_is_noop() {
 
 #[test]
 fn test_pause_unpause_roundtrip() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -219,7 +220,7 @@ fn test_pause_unpause_roundtrip() {
 
 #[test]
 fn test_require_not_paused_succeeds_when_active() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -230,7 +231,7 @@ fn test_require_not_paused_succeeds_when_active() {
 #[test]
 #[should_panic]
 fn test_require_not_paused_panics_when_paused() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -244,7 +245,7 @@ fn test_require_not_paused_panics_when_paused() {
 /// `require_paused` should succeed (not panic) when the contract IS paused.
 #[test]
 fn test_require_paused_succeeds_when_paused() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -257,7 +258,7 @@ fn test_require_paused_succeeds_when_paused() {
 #[test]
 #[should_panic]
 fn test_require_paused_panics_when_not_paused() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -268,7 +269,7 @@ fn test_require_paused_panics_when_not_paused() {
 /// Verify symmetry: require_not_paused and require_paused are strict inverses.
 #[test]
 fn test_require_paused_and_require_not_paused_are_symmetric() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -288,7 +289,7 @@ fn test_require_paused_and_require_not_paused_are_symmetric() {
 
 #[test]
 fn test_paused_since_none_when_not_paused() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -297,7 +298,7 @@ fn test_paused_since_none_when_not_paused() {
 
 #[test]
 fn test_paused_since_set_on_pause() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -311,7 +312,7 @@ fn test_paused_since_set_on_pause() {
 
 #[test]
 fn test_paused_since_cleared_on_unpause() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -324,7 +325,7 @@ fn test_paused_since_cleared_on_unpause() {
 
 #[test]
 fn test_paused_since_preserved_on_idempotent_pause() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -341,7 +342,7 @@ fn test_paused_since_preserved_on_idempotent_pause() {
 
 #[test]
 fn test_pause_reason_none_when_not_paused() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -350,7 +351,7 @@ fn test_pause_reason_none_when_not_paused() {
 
 #[test]
 fn test_pause_with_reason_stores_reason() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -363,7 +364,7 @@ fn test_pause_with_reason_stores_reason() {
 
 #[test]
 fn test_pause_reason_cleared_on_unpause() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -377,7 +378,7 @@ fn test_pause_reason_cleared_on_unpause() {
 
 #[test]
 fn test_pause_no_reason_leaves_reason_none() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -390,7 +391,7 @@ fn test_pause_no_reason_leaves_reason_none() {
 
 #[test]
 fn test_pause_until_expires_automatically() {
-    let env = Env::default();
+    let env = new_env();
     env.ledger().set_timestamp(1_700_000_000);
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
@@ -434,7 +435,7 @@ fn test_pause_until_expiry_boundary_timestamp() {
 
 #[test]
 fn test_pause_until_in_the_past_is_a_noop() {
-    let env = Env::default();
+    let env = new_env();
     env.ledger().set_timestamp(1_700_000_000);
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
@@ -446,7 +447,7 @@ fn test_pause_until_in_the_past_is_a_noop() {
 
 #[test]
 fn test_unpause_clears_expiry() {
-    let env = Env::default();
+    let env = new_env();
     env.ledger().set_timestamp(1_700_000_000);
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
@@ -461,7 +462,7 @@ fn test_unpause_clears_expiry() {
 
 #[test]
 fn test_scoped_pause_isolates_other_features() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
     use crate::PauseScope;
@@ -476,7 +477,7 @@ fn test_scoped_pause_isolates_other_features() {
 
 #[test]
 fn test_global_pause_overrides_every_scope() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
     use crate::PauseScope;
@@ -494,7 +495,7 @@ fn test_global_pause_overrides_every_scope() {
 
 #[test]
 fn test_unpause_scope_and_global_unpause() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
     use crate::PauseScope;
@@ -511,7 +512,7 @@ fn test_unpause_scope_and_global_unpause() {
 
 #[test]
 fn test_get_pauser_default_is_none() {
-    let env = Env::default();
+    let env = new_env();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -520,8 +521,7 @@ fn test_get_pauser_default_is_none() {
 
 #[test]
 fn test_admin_can_set_pauser() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -534,8 +534,7 @@ fn test_admin_can_set_pauser() {
 
 #[test]
 fn test_pauser_can_pause() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -551,8 +550,7 @@ fn test_pauser_can_pause() {
 #[test]
 #[should_panic]
 fn test_non_pauser_cannot_pause() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -567,8 +565,7 @@ fn test_non_pauser_cannot_pause() {
 #[test]
 #[should_panic]
 fn test_pauser_cannot_unpause() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -586,8 +583,7 @@ fn test_pauser_cannot_unpause() {
 #[test]
 #[should_panic]
 fn test_non_admin_cannot_set_pauser() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -603,8 +599,7 @@ fn test_non_admin_cannot_set_pauser() {
 #[test]
 #[should_panic]
 fn test_non_admin_cannot_clear_pauser() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -617,8 +612,7 @@ fn test_non_admin_cannot_clear_pauser() {
 
 #[test]
 fn test_admin_can_clear_pauser() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -655,8 +649,7 @@ fn test_clear_pauser_revokes_role() {
 #[test]
 #[should_panic]
 fn test_cleared_pauser_loses_pause_authority() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 
@@ -724,8 +717,7 @@ fn test_initialize_rejects_reinitialization() {
 
 #[test]
 fn test_pauser_change_events_emitted() {
-    let env = Env::default();
-    env.mock_all_auths();
+    let env = new_env_with_auths();
     let id = env.register(Harness, ());
     let client = HarnessClient::new(&env, &id);
 

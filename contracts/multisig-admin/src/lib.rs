@@ -66,9 +66,17 @@
 //!   `unpause` to govern this contract's own configuration.
 //!
 //! Read-only accessors (`get_signers`, `get_threshold`, `get_proposal`,
-//! `is_paused`) may be called by anyone, including off-chain tooling such as
-//! `tools/indexer` and other contracts deciding whether to trust this
-//! contract as an admin.
+//! `get_proposal_eta`, `get_execution_delay`, `get_signer_weight`,
+//! `get_total_weight`, `is_paused`) may be called by anyone, including
+//! off-chain tooling such as `tools/indexer` and other contracts deciding
+//! whether to trust this contract as an admin.
+//!
+//! ## View function naming
+//!
+//! Per the workspace convention documented in `CONTRIBUTING.md` (#987), every
+//! read-only accessor is prefixed with `get_` (e.g. `get_threshold`,
+//! `get_signers`). The only exception is boolean predicates, which use the
+//! `is_` prefix (`is_paused`). Mutating entrypoints never take a `get_` prefix.
 //!
 //! ## Composition with the other contracts in this repo
 //!
@@ -448,11 +456,7 @@ impl MultisigAdmin {
     /// One-time setup. `signers` is the initial signer set; `threshold` is
     /// the minimum number of valid signatures required (`1 <= threshold <=
     /// signers.len()`).
-    pub fn initialize(
-        env: Env,
-        signers: Vec<Address>,
-        threshold: u32,
-    ) -> Result<(), Error> {
+    pub fn initialize(env: Env, signers: Vec<Address>, threshold: u32) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Threshold) {
             return Err(Error::AlreadyInitialized);
         }
@@ -471,7 +475,7 @@ impl MultisigAdmin {
             }
         }
 
-        if threshold == 0 || threshold as usize > signers.len() as usize {
+        if threshold == 0 || threshold > signers.len() {
             return Err(Error::InvalidThreshold);
         }
         env.storage().instance().set(&DataKey::Signers, &signers);
@@ -562,6 +566,7 @@ impl MultisigAdmin {
     }
 
     /// Return the execution delay (in ledgers), or 0 if none is configured.
+    #[must_use]
     pub fn get_execution_delay(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -611,10 +616,14 @@ impl MultisigAdmin {
     }
 
     /// Returns the weight of a specific signer (defaults to 1 if signer is in set, 0 if not).
+    #[must_use]
     pub fn get_signer_weight(env: Env, signer: Address) -> u32 {
-        let signers: Vec<Address> = match env.storage().instance().get(&DataKey::Signers) {
-            Some(s) => s,
-            None => return 0,
+        let Some(signers) = env
+            .storage()
+            .instance()
+            .get::<_, Vec<Address>>(&DataKey::Signers)
+        else {
+            return 0;
         };
 
         let mut is_signer = false;
@@ -635,10 +644,14 @@ impl MultisigAdmin {
     }
 
     /// Returns the total weight of all signers in the current signer set.
+    #[must_use]
     pub fn get_total_weight(env: Env) -> u32 {
-        let signers: Vec<Address> = match env.storage().instance().get(&DataKey::Signers) {
-            Some(s) => s,
-            None => return 0,
+        let Some(signers) = env
+            .storage()
+            .instance()
+            .get::<_, Vec<Address>>(&DataKey::Signers)
+        else {
+            return 0;
         };
 
         let mut total: u32 = 0;
@@ -668,7 +681,11 @@ impl MultisigAdmin {
 
         for i in 0..signers.len() {
             let signer = signers.get(i).unwrap();
-            if !env.storage().instance().has(&DataKey::SignerWeight(signer.clone())) {
+            if !env
+                .storage()
+                .instance()
+                .has(&DataKey::SignerWeight(signer.clone()))
+            {
                 env.storage()
                     .instance()
                     .set(&DataKey::SignerWeight(signer), &1u32);
@@ -700,6 +717,7 @@ impl MultisigAdmin {
     }
 
     /// Check if the contract is currently paused.
+    #[must_use]
     pub fn is_paused(env: Env) -> bool {
         compliance_pausable::is_paused(&env)
     }
@@ -748,7 +766,11 @@ impl MultisigAdmin {
         signers.push_back(new_signer.clone());
         env.storage().instance().set(&DataKey::Signers, &signers);
         // Default weight is 1 if not previously configured
-        if !env.storage().instance().has(&DataKey::SignerWeight(new_signer.clone())) {
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::SignerWeight(new_signer.clone()))
+        {
             env.storage()
                 .instance()
                 .set(&DataKey::SignerWeight(new_signer.clone()), &1u32);
@@ -828,6 +850,7 @@ impl MultisigAdmin {
     /// signing threshold, as `(signers, threshold)`. Used by off-chain
     /// tooling (e.g. the indexer) and by other contracts deciding whether to
     /// trust this contract as an admin.
+    #[must_use]
     pub fn get_signers(env: Env) -> (Vec<Address>, u32) {
         let signers: Vec<Address> = env
             .storage()
@@ -842,6 +865,7 @@ impl MultisigAdmin {
         (signers, threshold)
     }
 
+    #[must_use]
     pub fn get_threshold(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -1003,7 +1027,7 @@ impl MultisigAdmin {
         // If threshold reached and eta is not set yet, set timelock.
         if approved_weight >= threshold && proposal.eta == 0 {
             let delay = Self::get_execution_delay(env.clone());
-            proposal.eta = current_ledger + delay;
+            proposal.eta = current_ledger.saturating_add(delay);
         }
 
         env.storage()
@@ -1128,7 +1152,11 @@ impl MultisigAdmin {
             return Err(Error::NotASigner);
         }
 
-        if !env.storage().instance().has(&DataKey::Proposal(proposal_id)) {
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Proposal(proposal_id))
+        {
             return Err(Error::ProposalNotFound);
         }
 
@@ -1220,7 +1248,11 @@ impl MultisigAdmin {
         if !signers.contains(signer) {
             return Err(Error::NotASigner);
         }
-        if !env.storage().instance().has(&DataKey::Proposal(proposal_id)) {
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Proposal(proposal_id))
+        {
             return Err(Error::ProposalNotFound);
         }
         env.storage()
@@ -1228,8 +1260,10 @@ impl MultisigAdmin {
             .remove(&DataKey::Proposal(proposal_id));
         remove_open_proposal(&env, proposal_id);
         extend_instance_ttl(&env);
-        env.events()
-            .publish((soroban_sdk::Symbol::new(&env, "prop_cancel"),), proposal_id);
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "prop_cancel"),),
+            proposal_id,
+        );
         Ok(())
     }
 
@@ -1237,6 +1271,7 @@ impl MultisigAdmin {
     ///
     /// `start` is an index into the open list and `limit` bounds the page so a
     /// caller cannot be forced to decode an unbounded vector (#802).
+    #[must_use]
     pub fn list_proposals(env: Env, start: u32, limit: u32) -> Vec<u64> {
         let current_ledger = env.ledger().sequence();
         let ids = open_proposals(&env);
@@ -1249,12 +1284,11 @@ impl MultisigAdmin {
                 .storage()
                 .instance()
                 .get(&DataKey::Proposal(id));
-            let live = match proposal {
-                Some(p) if p.expiry > current_ledger => true,
-                _ => {
-                    env.storage().instance().remove(&DataKey::Proposal(id));
-                    false
-                }
+            let live = if let Some(p) = proposal {
+                p.expiry > current_ledger
+            } else {
+                env.storage().instance().remove(&DataKey::Proposal(id));
+                false
             };
             if !live {
                 continue;

@@ -413,6 +413,7 @@ impl CircuitBreaker {
     /// Returns every scope frozen via `freeze_scope`, in the order they were
     /// frozen. A global freeze covers all scopes but is not reflected here;
     /// check `is_frozen` for that.
+    #[must_use]
     pub fn list_frozen_scopes(env: Env) -> Vec<Symbol> {
         Self::frozen_scopes(&env)
     }
@@ -534,6 +535,7 @@ impl CircuitBreaker {
     }
 
     /// Returns `true` while config writes are paused. Unrelated to `is_frozen`.
+    #[must_use]
     pub fn is_paused(env: Env) -> bool {
         compliance_pausable::is_paused(&env)
     }
@@ -583,11 +585,14 @@ impl CircuitBreaker {
         Ok(())
     }
 
+    /// Returns `true` if `address` is a configured guardian.
+    #[must_use]
     pub fn is_guardian(env: Env, address: Address) -> bool {
         Self::contains(&Self::guardians(&env), &address)
     }
 
     /// Returns every configured guardian, in insertion order.
+    #[must_use]
     pub fn list_guardians(env: Env) -> Vec<Address> {
         Self::guardians(&env)
     }
@@ -595,6 +600,7 @@ impl CircuitBreaker {
     /// Return the most recent freeze records, ordered from oldest to newest.
     /// At most `MAX_FREEZE_HISTORY` records are retained; `limit` selects the
     /// newest records from that bounded history.
+    #[must_use]
     pub fn freeze_history(env: Env, limit: u32) -> Vec<FreezeRecord> {
         let history: Vec<FreezeRecord> =
             env.storage().instance().get(&DataKey::FreezeHistory).unwrap_or_else(|| Vec::new(&env));
@@ -697,6 +703,7 @@ impl CircuitBreaker {
     }
 
     /// Return the pending upgrade and its activation ledger, if one exists.
+    #[must_use]
     pub fn get_pending_upgrade(env: Env) -> Option<UpgradeState> {
         env.storage().instance().get(&DataKey::PendingUpgrade)
     }
@@ -715,6 +722,7 @@ impl CircuitBreaker {
 
     /// Returns the pending admin address if one has been proposed and
     /// not yet cancelled or accepted.
+    #[must_use]
     pub fn get_pending_admin(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::PendingAdmin)
     }
@@ -727,6 +735,7 @@ impl CircuitBreaker {
         Ok(Metadata { version: String::from_str(&env, env!("CARGO_PKG_VERSION")), admin })
     }
 
+    #[must_use]
     fn timed_freeze_active(env: &Env) -> bool {
         let until: u32 = env
             .storage()
@@ -736,14 +745,17 @@ impl CircuitBreaker {
         env.ledger().sequence() < until
     }
 
+    #[must_use]
     fn frozen_scopes(env: &Env) -> Vec<Symbol> {
         env.storage().instance().get(&DataKey::FrozenScopes).unwrap_or_else(|| Vec::new(env))
     }
 
+    #[must_use]
     fn guardians(env: &Env) -> Vec<Address> {
         env.storage().instance().get(&DataKey::Guardians).unwrap_or_else(|| Vec::new(env))
     }
 
+    #[must_use]
     fn contains(guardians: &Vec<Address>, address: &Address) -> bool {
         guardians.iter().any(|g| g == *address)
     }

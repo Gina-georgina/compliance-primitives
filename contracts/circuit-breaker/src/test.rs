@@ -5,8 +5,8 @@ use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::{xdr, Env, IntoVal, TryFromVal};
 
 fn setup(env: &Env) -> (Address, CircuitBreakerClient<'_>) {
-    env.mock_all_auths();
-    let admin = Address::generate(env);
+    compliance_test_utils::setup_env(env);
+    let admin = compliance_test_utils::register_admin(env);
     let contract_id = env.register(CircuitBreaker, ());
     let client = CircuitBreakerClient::new(env, &contract_id);
     client.initialize(&admin);
@@ -468,8 +468,8 @@ impl FuzzRng {
 
 fn fuzz_guardian_sequences(seed: u64, iterations: u64, ops: u64) {
     let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
+    compliance_test_utils::setup_env(&env);
+    let admin = compliance_test_utils::register_admin(&env);
     let contract_id = env.register(CircuitBreaker, ());
     let client = CircuitBreakerClient::new(&env, &contract_id);
     client.initialize(&admin);

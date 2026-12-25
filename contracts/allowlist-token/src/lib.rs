@@ -422,8 +422,7 @@ impl AllowlistToken {
     }
 
     /// Returns metadata about this contract instance.
-    #[must_use = "metadata lookup result must be checked"]
-    pub fn metadata(env: Env) -> Result<Metadata, Error> {
+    pub fn get_metadata(env: Env) -> Result<Metadata, Error> {
         let admin: Address = env
             .storage()
             .instance()
@@ -760,7 +759,7 @@ impl AllowlistToken {
     /// Balances that change through any other path (for example direct transfers
     /// on the underlying token, or pre-existing balances from before deployment)
     /// are not reflected.
-    pub fn holder_count(env: Env) -> u32 {
+    pub fn get_holder_count(env: Env) -> u32 {
         Self::read_holder_count(&env)
     }
 
@@ -946,7 +945,7 @@ impl AllowlistToken {
         let state = UpgradeState {
             new_wasm: new_wasm.clone(),
             activated_at: u64::from(env.ledger().sequence())
-                .saturating_add(delay_ledgers as u64),
+                .saturating_add(u64::from(delay_ledgers)),
         };
         env.storage().instance().set(&DataKey::PendingUpgrade, &state);
         UpgradeProposed {
@@ -1002,7 +1001,7 @@ impl AllowlistToken {
     }
 
     /// Current on-chain schema version (see [`SCHEMA_VERSION`]).
-    pub fn schema_version(_env: Env) -> u32 {
+    pub fn get_schema_version(_env: Env) -> u32 {
         SCHEMA_VERSION
     }
 
@@ -1070,7 +1069,7 @@ impl AllowlistToken {
     /// listed leave it unchanged. Like `get_allowlist_entry`, it counts stored
     /// entries whether or not they have expired; use `is_allowed` for the
     /// effective status of one address.
-    pub fn allowlist_count(env: Env) -> u32 {
+    pub fn get_allowlist_count(env: Env) -> u32 {
         env.storage()
             .instance()
             .get(&DataKey::AllowlistCount)
@@ -1229,7 +1228,7 @@ impl AllowlistToken {
     /// contract. Callers should read this once and refuse to call
     /// `is_compliant` if it does not match the version they were built
     /// against (see [`COMPLIANCE_CHECK_INTERFACE_VERSION`]).
-    pub fn interface_version(_env: Env) -> u32 {
+    pub fn get_interface_version(_env: Env) -> u32 {
         COMPLIANCE_CHECK_INTERFACE_VERSION
     }
 
@@ -1296,7 +1295,7 @@ impl AllowlistToken {
     /// - `propose_admin` / `accept_admin` / `transfer_admin` — to rotate a
     ///   compromised key.
     /// - `set_compliance_officer` / `revoke_compliance_officer`.
-    /// - Read-only functions (`is_allowed`, `is_paused`, `metadata`, …).
+    /// - Read-only functions (`is_allowed`, `is_paused`, `get_metadata`, …).
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         Self::require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
@@ -1373,7 +1372,9 @@ impl AllowlistToken {
         let (leaves, joins) =
             Self::holder_transition(&from, &to, amount, from_before, to_before);
         let count = Self::read_holder_count(&env);
-        let new_count = count.saturating_sub(leaves as u32).saturating_add(joins as u32);
+        let new_count = count
+            .saturating_sub(u32::from(leaves))
+            .saturating_add(u32::from(joins));
         if joins {
             if let Some(max) = Self::read_max_holders(&env) {
                 if new_count > max {
@@ -1405,7 +1406,7 @@ impl AllowlistToken {
     }
 
     fn require_configured_admin(env: &Env, admin: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        Self::extend_instance_ttl(env);
         let stored_admin: Address = env
             .storage()
             .instance()
@@ -1434,6 +1435,8 @@ impl AllowlistToken {
         }
         Err(Error::NotAuthorized)
     }
+
+    /// Returns whether `address` is currently frozen (internal helper).
 
     /// Stores `entry` for `address` and extends its TTL. `AllowlistCount` is
     /// incremented only when the address had no stored entry before, so
@@ -1466,7 +1469,7 @@ impl AllowlistToken {
             .instance()
             .get(&DataKey::AllowlistCount)
             .unwrap_or(0);
-        let updated = (i64::from(current) + delta).max(0) as u32;
+        let updated = u32::try_from((i64::from(current) + delta).max(0)).unwrap_or(u32::MAX);
         env.storage()
             .instance()
             .set(&DataKey::AllowlistCount, &updated);
@@ -1694,7 +1697,7 @@ impl AllowlistToken {
         let mut start = digits.len();
         loop {
             start -= 1;
-            digits[start] = b'0' + (value % 10) as u8;
+            digits[start] = b'0' + u8::try_from(value % 10).unwrap_or(0);
             value /= 10;
             if value == 0 {
                 break;

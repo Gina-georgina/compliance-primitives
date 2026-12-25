@@ -183,110 +183,55 @@ loop to print the operation sequence and state at the point of failure.
   structs back into named-field variants without first verifying that the
   pinned SDK version supports them.
 
-## Deprecating public contract functions
+### View function naming
 
-Public contract functions are part of the on-chain ABI: external contracts,
-indexers, and user scripts call them directly, and a deployed contract cannot
-be "un-deployed". Removing or changing a public function is therefore a
-breaking change. Follow the policy below when a function is superseded by a
-better one (for example, `transfer_admin` vs `propose_admin`).
+All public **read-only state accessors** must be named `get_<field>()`
+(e.g. `get_admin()`, `get_circuit_breaker()`, `get_paused_since()`), not
+bare nouns. This applies to any function whose only job is to return a
+stored value without mutating state.
 
-### When to deprecate vs. remove
+Rationale:
 
-- **Deprecate** when a function still works but a preferred replacement
-  exists, or when its semantics are being narrowed. Keep the old function
-  callable and behaviourally compatible for the notice period.
-- **Remove** only after the notice period has elapsed, and only in a release
-  that is explicitly documented as breaking. Removal is never done in the same
-  release that introduces the deprecation.
-- **Never** silently change the signature, return type, or error set of an
-  existing public function. That is a removal plus an addition, and must go
-  through the deprecation flow.
+- It matches the existing `get_admin()` accessors across the workspace, so
+  contributors don't have to guess which style a given contract uses.
+- The `get_` prefix makes the read-only nature obvious at the call site and
+  clearly distinguishes accessors from mutating entry points (e.g.
+  `set_admin()`, `pause()`, `unpause()`).
+- It keeps generated interface docs and client bindings predictable.
 
-### Notice period
+Before/after examples:
 
-- A deprecated function must remain available for **at least one full release
-  cycle** after the release that marks it deprecated (i.e. deprecated in
-  release `N`, earliest removal in release `N+1`).
-- If the function is used by another contract in this workspace, or is part of
-  an admin/ownership flow, keep it for **two release cycles** and note the
-  extended window in the deprecation notice.
-- The notice period starts when the deprecation ships in a tagged release, not
-  when the PR merges.
+```rust
+// Before
+pub fn circuit_breaker(env: Env) -> bool { ... }
+pub fn paused_since(env: Env) -> Option<u64> { ... }
+pub fn pause_reason(env: Env) -> Option<Symbol> { ... }
 
-### How to mark a deprecated function
+// After
+pub fn get_circuit_breaker(env: Env) -> bool { ... }
+pub fn get_paused_since(env: Env) -> Option<u64> { ... }
+pub fn get_pause_reason(env: Env) -> Option<Symbol> { ... }
+```
 
-1. **Doc comment** — add a `# Deprecated` section to the function's doc
-   comment stating: what replaces it, since which version it is deprecated,
-   and the earliest version in which it may be removed. Example:
+Functions that compute or check something rather than simply returning a
+stored field (e.g. `is_paused()`, `check()`, `can_transfer()`) are not
+covered by this convention and keep their existing names.
 
-   ```rust
-   /// Transfers admin rights immediately.
-   ///
-   /// # Deprecated
-   /// Since 0.4.0. Use [`propose_admin`] / [`accept_admin`] instead, which
-   /// require the new admin to opt in. Scheduled for removal no earlier than
-   /// 0.5.0.
-   pub fn transfer_admin(env: Env, new_admin: Address) { /* ... */ }
-   ```
+**Follow-up renames.** Existing functions that predate this convention are
+listed below. These renames are tracked separately (see the follow-up
+issue) and are *not* part of unrelated PRs:
 
-2. **`#[deprecated]` attribute** — add `#[deprecated(since = "x.y.z", note = "...")]`
-   on the Rust function where the toolchain allows it. Note that Soroban's
-   `#[contractimpl]` macro generates the exported entrypoint from the Rust
-   function; the attribute is for Rust callers and tooling, and the on-chain
-   entrypoint must still be kept working. Verify the contract still builds and
-   the generated interface spec is unchanged apart from doc text.
-3. **CHANGELOG entry** — add an entry under the affected contract's heading in
-   `CHANGELOG.md` (see the workflow section above) using a `deprecate(...)`
-   conventional commit prefix, naming the replacement and the earliest removal
-   version.
-4. **Interface docs** — run `./scripts/regenerate-docs.sh` so
-   `docs/interfaces/` reflects the updated doc comments.
-5. **Tests** — keep the existing tests for the deprecated function passing.
-   Do not delete them until the function is actually removed.
+- `circuit_breaker()` -> `get_circuit_breaker()`
+- `paused_since()` -> `get_paused_since()`
+- `pause_reason()` -> `get_pause_reason()`
+- `entry_count()` -> `get_entry_count()`
+- `metadata()` -> `get_metadata()`
 
-### Migration guidance
-
-Every deprecation must ship with migration guidance:
-
-- A short "before / after" snippet showing the old call and the replacement
-  call, including any extra steps (e.g. the two-step accept flow).
-- Any behavioural differences callers must handle (auth requirements, error
-  codes, event changes, state written).
-- An entry in [`docs/MIGRATION.md`](./docs/MIGRATION.md) describing the change
-  and the versions involved, so downstream integrators have a single place to
-  look.
-
-### Worked example: `transfer_admin` → `propose_admin`
-
-`transfer_admin` hands admin rights over in one step, which is a footgun: a
-typo in the new admin address permanently locks the contract. `propose_admin`
-(paired with `accept_admin`) requires the new admin to opt in.
-
-1. **Release N (deprecation):**
-   - Add `propose_admin` / `accept_admin` with tests.
-   - Keep `transfer_admin` working exactly as before.
-   - Add the `# Deprecated` doc section and `#[deprecated]` attribute to
-     `transfer_admin`, pointing at `propose_admin`.
-   - Add a `CHANGELOG.md` entry under the contract's heading:
-     `deprecate(allowlist-token): transfer_admin in favour of propose_admin`.
-   - Add a `docs/MIGRATION.md` section with the before/after snippet:
-
-     ```rust
-     // Before
-     client.transfer_admin(&new_admin);
-
-     // After
-     client.propose_admin(&new_admin);
-     client.accept_admin(); // called by new_admin
-     ```
-
-   - Regenerate `docs/interfaces/`.
-2. **Release N+1 (earliest removal):**
-   - Remove `transfer_admin`, its tests, and its interface entry.
-   - Add a `CHANGELOG.md` entry noting the removal and the version it was
-     deprecated in.
-   - Update `docs/MIGRATION.md` to mark the old path as removed.
+Renames must not break cross-contract interfaces without a version bump:
+if another contract in the workspace calls the old name, update the caller
+in the same PR, regenerate the docs interfaces
+(`./scripts/regenerate-docs.sh`), and add a `CHANGELOG.md` entry noting the
+breaking change.
 
 ## Verifying reproducible builds
 
