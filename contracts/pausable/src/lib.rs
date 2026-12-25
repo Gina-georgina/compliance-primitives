@@ -156,7 +156,28 @@ enum DataKey {
     Pauser,
 }
 
-///Feature-level pause scope (#805). A global pause overrides every scope.
+/// Feature-level pause scope (#805).
+///
+/// A scope identifies a category of operations that can be paused
+/// independently of the global pause flag, so an incident affecting one
+/// feature (e.g. minting) does not have to halt the whole contract.
+///
+/// **Global pause overrides every scope**: while [`is_paused`] returns `true`,
+/// every scope is treated as paused regardless of whether it was individually
+/// paused via [`pause_scope`]. Scoped pauses are stored in instance storage
+/// under [`DataKey::PausedScopes`] and are cleared by [`unpause`] as well as by
+/// [`unpause_scope`] for the individual scope.
+///
+/// # Example
+///
+/// ```ignore
+/// use pausable::PauseScope;
+///
+/// pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), Error> {
+///     pausable::require_not_paused_scope_or(&env, PauseScope::Mint, Error::Paused)?;
+///     // ... mint logic ...
+/// }
+/// ```
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PauseScope {
@@ -178,6 +199,37 @@ fn active_scopes(env: &Env) -> soroban_sdk::Vec<PauseScope> {
 }
 
 /// Pause a single feature while other features remain operational.
+///
+/// # Parameters
+///
+/// - `env`: the contract environment; the paused scope set is stored in
+///   instance storage under [`DataKey::PausedScopes`].
+/// - `scope`: the [`PauseScope`] to pause.
+///
+/// # Authorization
+///
+/// This helper performs **no** authentication. The consuming contract must
+/// authenticate the admin (e.g. `admin.require_auth()`) before calling it.
+///
+/// # Semantics
+///
+/// - Idempotent: pausing an already-paused scope is a no-op.
+/// - Only `scope` is affected; other scopes and the global pause flag are
+///   untouched.
+/// - A global pause ([`pause`]) still overrides every scope, so
+///   [`is_paused_scope`] returns `true` for all scopes while the contract is
+///   globally paused.
+/// - The pause has no expiry; it lasts until [`unpause_scope`] for this scope
+///   or [`unpause`], which clears all scoped pauses.
+///
+/// # Example
+///
+/// ```ignore
+/// pub fn pause_minting(env: Env, admin: Address) {
+///     admin.require_auth();
+///     pausable::pause_scope(&env, PauseScope::Mint);
+/// }
+/// ```
 pub fn pause_scope(env: &Env, scope: PauseScope) {
     let mut scopes = active_scopes(env);
     if !scopes.contains(scope) {
@@ -187,6 +239,35 @@ pub fn pause_scope(env: &Env, scope: PauseScope) {
 }
 
 /// Resume a previously paused feature. The global pause is unaffected.
+///
+/// # Parameters
+///
+/// - `env`: the contract environment.
+/// - `scope`: the [`PauseScope`] to resume.
+///
+/// # Authorization
+///
+/// This helper performs **no** authentication. The consuming contract must
+/// authenticate the admin (e.g. `admin.require_auth()`) before calling it.
+///
+/// # Semantics
+///
+/// - Idempotent: resuming a scope that is not paused is a no-op.
+/// - Only `scope` is removed from the paused set; other scopes remain paused.
+/// - The global pause flag is **not** cleared — call [`unpause`] for that.
+///   Conversely, [`unpause`] clears *all* scoped pauses, so after a global
+///   unpause no scope remains paused.
+/// - When the last paused scope is removed, the underlying storage entry is
+///   deleted.
+///
+/// # Example
+///
+/// ```ignore
+/// pub fn resume_minting(env: Env, admin: Address) {
+///     admin.require_auth();
+///     pausable::unpause_scope(&env, PauseScope::Mint);
+/// }
+/// ```
 pub fn unpause_scope(env: &Env, scope: PauseScope) {
     let scopes = active_scopes(env);
     let mut remaining = soroban_sdk::Vec::new(env);
@@ -204,13 +285,59 @@ pub fn unpause_scope(env: &Env, scope: PauseScope) {
 
 /// Returns `true` when the contract is globally paused or `scope` is paused.
 ///
+/// # Parameters
+///
+/// - `env`: the contract environment.
+/// - `scope`: the [`PauseScope`] to query.
+///
+/// # Semantics
+///
 /// A global pause overrides every scope, so callers guarding a specific
 /// feature with [`require_not_paused_scope`] also stop during a full stop.
+/// Scoped pauses have no expiry; they remain in effect until
+/// [`unpause_scope`] for that scope or [`unpause`], which clears all scoped
+/// pauses.
+///
+/// This is a read-only helper and requires no authorization.
+///
+/// # Example
+///
+/// ```ignore
+/// if pausable::is_paused_scope(&env, PauseScope::Transfer) {
+///     // transfers are halted (either by scope or by a global pause)
+/// }
+/// ```
 pub fn is_paused_scope(env: &Env, scope: PauseScope) -> bool {
     is_paused(env) || active_scopes(env).contains(scope)
 }
 
 /// Panic if the contract is globally paused or `scope` is paused.
+///
+/// # Parameters
+///
+/// - `env`: the contract environment.
+/// - `scope`: the [`PauseScope`] guarding the caller's operation.
+///
+/// # Semantics
+///
+/// Panics with `"contract is paused"` when [`is_paused_scope`] is `true` —
+/// that is, when `scope` was paused via [`pause_scope`] **or** the contract
+/// is globally paused via [`pause`] / [`pause_with_reason`] / [`pause_until`].
+/// A global pause overrides every scope. Scoped pauses have no expiry and are
+/// cleared by [`unpause_scope`] (for one scope) or [`unpause`] (for all).
+///
+/// This is a guard helper and requires no authorization; call it at the top of
+/// state-mutating entry points. Prefer [`require_not_paused_scope_or`] when the
+/// entry point returns a typed contract error instead of panicking.
+///
+/// # Example
+///
+/// ```ignore
+/// pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+///     pausable::require_not_paused_scope(&env, PauseScope::Transfer);
+///     // ... transfer logic ...
+/// }
+/// ```
 pub fn require_not_paused_scope(env: &Env, scope: PauseScope) {
     if is_paused_scope(env, scope) {
         panic!("contract is paused");
@@ -218,6 +345,34 @@ pub fn require_not_paused_scope(env: &Env, scope: PauseScope) {
 }
 
 /// Return `Err(err)` if the contract is globally paused or `scope` is paused.
+///
+/// # Parameters
+///
+/// - `env`: the contract environment.
+/// - `scope`: the [`PauseScope`] guarding the caller's operation.
+/// - `err`: the typed error returned when the operation is blocked.
+///
+/// # Semantics
+///
+/// Returns `Err(err)` when [`is_paused_scope`] is `true` — that is, when
+/// `scope` was paused via [`pause_scope`] **or** the contract is globally
+/// paused via [`pause`] / [`pause_with_reason`] / [`pause_until`]. A global
+/// pause overrides every scope. Scoped pauses have no expiry and are cleared by
+/// [`unpause_scope`] (for one scope) or [`unpause`] (for all).
+///
+/// This is a guard helper and requires no authorization. Use it instead of
+/// [`require_not_paused_scope`] in entry points that surface pause state as a
+/// typed contract error (via `?`) rather than panicking.
+///
+/// # Example
+///
+/// ```ignore
+/// pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), Error> {
+///     pausable::require_not_paused_scope_or(&env, PauseScope::Mint, Error::ContractPaused)?;
+///     // ... mint logic ...
+///     Ok(())
+/// }
+/// ```
 pub fn require_not_paused_scope_or<E>(env: &Env, scope: PauseScope, err: E) -> Result<(), E> {
     if is_paused_scope(env, scope) {
         Err(err)
