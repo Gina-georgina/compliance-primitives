@@ -20,8 +20,8 @@
 //!   require no auth.
 //! - **The admin** (an issuer key or, preferably, a `multisig-admin` contract
 //!   address) calls `initialize`, `set_denylist_gate`, `set_jurisdiction_flag`,
-//!   `set_circuit_breaker`, `set_allowlist`, `clear_allowlist`, `set_admin`,
-//!   `pause`, `unpause`, and `upgrade`.
+//!   `set_circuit_breaker`, `clear_circuit_breaker`, `set_allowlist`,
+//!   `clear_allowlist`, `set_admin`, `pause`, `unpause`, and `upgrade`.
 //!   Every mutation requires the admin's auth.
 //! - **Off-chain tooling and auditors** call the read-only views
 //!   (`get_admin`, `get_config`, `get_checks_summary`, `is_paused`,
@@ -413,10 +413,26 @@ pub struct CircuitBreakerSet {
     pub breaker: Address,
 }
 
+/// Emitted when `clear_circuit_breaker` unregisters the circuit-breaker check.
+/// `previous` is the address that was registered before the clear.
+#[contractevent]
+pub struct CircuitBreakerCleared {
+    #[topic]
+    pub previous: Address,
+}
+
 #[contractevent]
 pub struct AllowlistTokenSet {
     #[topic]
     pub allowlist: Address,
+}
+
+/// Emitted when `clear_allowlist` unregisters the allowlist-token check.
+/// `previous` is the address that was registered before the clear.
+#[contractevent]
+pub struct AllowlistTokenCleared {
+    #[topic]
+    pub previous: Address,
 }
 
 /// Emitted whenever the contract is upgraded to a new WASM implementation,
@@ -605,11 +621,21 @@ impl ComplianceAggregator {
         Ok(())
     }
 
-    /// Unregister the `allowlist-token` check. Admin-only.
+    /// Unregister the `allowlist-token` check. Admin-only. Afterwards the
+    /// allowlist check is skipped, as if it had never been registered. Emits
+    /// an `AllowlistTokenCleared` event carrying the removed address when a
+    /// source was registered.
     pub fn clear_allowlist(env: Env, admin: Address) -> Result<(), Error> {
         compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
         Self::require_admin(&env, &admin)?;
-        env.storage().instance().remove(&DataKey::AllowlistToken);
+        if let Some(previous) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::AllowlistToken)
+        {
+            env.storage().instance().remove(&DataKey::AllowlistToken);
+            AllowlistTokenCleared { previous }.publish(&env);
+        }
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -622,6 +648,25 @@ impl ComplianceAggregator {
         env.storage().instance().set(&DataKey::CircuitBreaker, &breaker);
         extend_instance_ttl(&env);
         CircuitBreakerSet { breaker }.publish(&env);
+        Ok(())
+    }
+
+    /// Unregister the `circuit-breaker` check. Admin-only. Afterwards the
+    /// circuit-breaker check is skipped, as if it had never been registered.
+    /// Emits a `CircuitBreakerCleared` event carrying the removed address
+    /// when a breaker was registered.
+    pub fn clear_circuit_breaker(env: Env, admin: Address) -> Result<(), Error> {
+        compliance_pausable::require_not_paused_or(&env, Error::ContractPaused)?;
+        Self::require_admin(&env, &admin)?;
+        if let Some(previous) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::CircuitBreaker)
+        {
+            env.storage().instance().remove(&DataKey::CircuitBreaker);
+            CircuitBreakerCleared { previous }.publish(&env);
+        }
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -692,6 +737,22 @@ impl ComplianceAggregator {
 
     /// Returns the current configuration of this aggregator instance, including
     /// all registered check contract addresses.
+    ///
+    /// The return value is an [`AggregatorConfig`] with four
+    /// `Option<Address>` fields, always present in this order:
+    ///
+    /// - `denylist_gate`: the registered `denylist-gate` address, or `None`
+    ///   if unset (never registered, or cleared via `clear_denylist_gate`).
+    /// - `jurisdiction_flag`: the registered `jurisdiction-flag` address, or
+    ///   `None` if unset.
+    /// - `circuit_breaker`: the registered `circuit-breaker` address, or
+    ///   `None` if unset.
+    /// - `allowlist_token`: the registered `allowlist-token` address, or
+    ///   `None` if unset.
+    ///
+    /// An unset source is always represented as `None`; the call never fails
+    /// and never panics, even before `initialize` (in which case all four
+    /// fields are `None`).
     pub fn get_config(env: Env) -> AggregatorConfig {
         AggregatorConfig {
             denylist_gate: env.storage().instance().get(&DataKey::DenylistGate),
