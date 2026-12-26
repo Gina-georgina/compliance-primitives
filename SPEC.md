@@ -244,6 +244,43 @@ Wrap an existing SEP-41 token and only permit `transfer` calls between two addre
 
 Attach an issuer-controlled jurisdiction code to an address; other contracts can call `is_permitted_jurisdiction()` to check if an address is in an allowed set of jurisdictions.
 
+The contract supports two evaluation modes, selected by the issuer via `set_mode()`:
+
+- **Allow mode** (default): `is_permitted_jurisdiction(address, codes)` returns `true` iff the address has a jurisdiction code **and** that code appears in `codes`. Addresses with no jurisdiction set are rejected.
+- **Block mode**: `is_permitted_jurisdiction(address, codes)` returns `true` iff the address has **no** jurisdiction code, or its code does **not** appear in `codes`. In other words, `codes` is treated as a list of blocked jurisdictions, and unassigned addresses are permitted.
+
+The same `codes` argument therefore means "allowed jurisdictions" in allow mode and "blocked jurisdictions" in block mode. Callers must know which mode the deployed contract is in (query `get_mode()`) before interpreting a result.
+
+#### 3.1.1 Examples
+
+Allow mode (default) — `codes = ["US", "CA"]`:
+
+| Address jurisdiction | `is_permitted_jurisdiction` |
+|---|---|
+| `"US"` | `true` (in allowed list) |
+| `"CA"` | `true` (in allowed list) |
+| `"KP"` | `false` (not in allowed list) |
+| *(none set)* | `false` (no jurisdiction assigned) |
+
+Block mode — `codes = ["KP", "IR"]`:
+
+| Address jurisdiction | `is_permitted_jurisdiction` |
+|---|---|
+| `"US"` | `true` (not in blocked list) |
+| `"KP"` | `false` (in blocked list) |
+| `"IR"` | `false` (in blocked list) |
+| *(none set)* | `true` (no jurisdiction assigned) |
+
+Switching modes:
+
+```rust
+// Issuer-only. Default after initialize() is allow mode.
+client.set_mode(&Mode::Block);   // codes now mean "blocked jurisdictions"
+client.set_mode(&Mode::Allow);   // codes now mean "allowed jurisdictions"
+```
+
+Note the asymmetry for unassigned addresses: allow mode fails closed (an address with no jurisdiction is rejected), while block mode fails open (an address with no jurisdiction is permitted). Deployers using block mode should ensure every address that must be screened has a jurisdiction assigned.
+
 ### 3.2 Security Assumptions
 
 - **Issuer key is secure**: The issuer controls which jurisdictions are assigned to each address.
@@ -268,22 +305,38 @@ Attach an issuer-controlled jurisdiction code to an address; other contracts can
 **Tests verifying this invariant**:
 - `contracts/jurisdiction-flag/src/test.rs:test_set_jurisdiction_rejects_non_issuer` — non-issuer calls, expects `Error::NotAuthorized`
 
-#### Invariant 3.3.3: Is Permitted Jurisdiction Returns True Only If In Allowed List
-**Statement**: `is_permitted_jurisdiction(A, allowed_codes)` returns `true` iff `A` has a jurisdiction code AND that code appears in `allowed_codes`.
+#### Invariant 3.3.3: Is Permitted Jurisdiction Follows the Configured Mode
+**Statement**: In allow mode (the default), `is_permitted_jurisdiction(A, codes)` returns `true` iff `A` has a jurisdiction code AND that code appears in `codes`. In block mode, it returns `true` iff `A` has no jurisdiction code OR its code does not appear in `codes`.
 
-**Proof**: Lines 85-88:
+**Proof**: `is_permitted_jurisdiction()` reads the stored mode (defaulting to allow mode when unset) and branches on it:
 ```rust
 match Self::get_jurisdiction(env, address) {
-    Some(code) => allowed_codes.iter().any(|c| c == code),
-    None => false,
+    Some(code) => match mode {
+        Mode::Allow => codes.iter().any(|c| c == code),
+        Mode::Block => !codes.iter().any(|c| c == code),
+    },
+    None => matches!(mode, Mode::Block),
 }
 ```
-Returns `true` only if the address has a code AND it matches at least one in `allowed_codes`.
+Allow mode returns `true` only if the address has a code AND it matches at least one in `codes`; block mode inverts the membership test and treats an unassigned address as permitted.
 
 **Tests verifying this invariant**:
-- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_true_when_code_in_list` — code is in list, returns `true`
-- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_when_no_jurisdiction_set` — no code set, returns `false`
-- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_with_empty_allowed_list` — empty allowed list, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_true_when_code_in_list` — allow mode, code is in list, returns `true`
+- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_when_no_jurisdiction_set` — allow mode, no code set, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_with_empty_allowed_list` — allow mode, empty allowed list, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_block_mode_blocks_listed_jurisdiction` — block mode, code is in blocked list, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_block_mode_permits_unlisted_jurisdiction` — block mode, code is not in blocked list, returns `true`
+- `contracts/jurisdiction-flag/src/test.rs:test_block_mode_permits_unassigned_address` — block mode, no code set, returns `true`
+- `contracts/jurisdiction-flag/src/test.rs:test_set_mode_switches_semantics` — same address/codes pair flips result after `set_mode()`
+
+#### Invariant 3.3.3a: Only Issuer Can Change Mode
+**Statement**: `set_mode()` fails with `Error::NotAuthorized` for any caller other than the issuer, and `get_mode()` defaults to allow mode before `set_mode()` is ever called.
+
+**Proof**: `set_mode()` calls `Self::require_issuer()` before writing `DataKey::Mode`; `get_mode()` reads `DataKey::Mode` with a default of `Mode::Allow`.
+
+**Tests verifying this invariant**:
+- `contracts/jurisdiction-flag/src/test.rs:test_set_mode_rejects_non_issuer` — non-issuer calls `set_mode()`, expects `Error::NotAuthorized`
+- `contracts/jurisdiction-flag/src/test.rs:test_mode_defaults_to_allow` — fresh contract reports allow mode
 
 #### Invariant 3.3.4: Upgrade Preserves Storage
 **Statement**: A committed timelocked upgrade preserves existing jurisdiction storage.

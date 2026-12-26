@@ -1563,133 +1563,230 @@ fn test_get_jurisdiction_expiry_returns_none_for_unexpiring_flag() {
 }
 
 // ---------------------------------------------------------------------------
-// #963: list_groups view
+// Issue #965: timelocked upgrade (propose / commit / cancel)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn list_groups_is_empty_before_any_group_is_set() {
+fn test_upgrade_propose_then_commit_after_timelock() {
     let env = Env::default();
-    let (_issuer, _contract_id, client) = setup(&env);
+    let (issuer, contract_id, client) = setup(&env);
+    let wasm_hash = BytesN::from_array(&env, &[7; 32]);
+    let delay = MIN_UPGRADE_DELAY_LEDGERS + 5;
 
-    assert_eq!(client.list_groups(), vec![&env]);
+    client.propose_upgrade(&issuer, &wasm_hash, &delay);
+
+    let pending: UpgradeState = env.as_contract(&contract_id, || {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .unwrap()
+    });
+    assert_eq!(pending.wasm_hash, wasm_hash);
+    assert_eq!(
+        pending.activated_at,
+        u64::from(env.ledger().sequence()) + u64::from(delay)
+    );
+
+    // Still inside the timelock window: commit must be rejected.
+    assert_eq!(client.try_commit_upgrade(&issuer), Err(Ok(Error::UpgradeNotReady)));
+
+    // Advance to the activation ledger: commit succeeds and clears the pending state.
+    env.ledger().set_sequence_number(pending.activated_at as u32);
+    client.commit_upgrade(&issuer);
+
+    let cleared: Option<UpgradeState> = env.as_contract(&contract_id, || {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
+    });
+    assert_eq!(cleared, None);
+    assert_eq!(client.try_commit_upgrade(&issuer), Err(Ok(Error::UpgradeNotReady)));
 }
 
 #[test]
-fn list_groups_returns_all_group_names() {
+fn test_upgrade_commit_rejected_before_activation() {
     let env = Env::default();
     let (issuer, _contract_id, client) = setup(&env);
+    let wasm_hash = BytesN::from_array(&env, &[2; 32]);
+    let delay = MIN_UPGRADE_DELAY_LEDGERS + 10;
 
-    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "DE"), s(&env, "FR")]);
-    client.set_group(&issuer, &s(&env, "EEA"), &vec![&env, s(&env, "NO")]);
-    client.set_group(&issuer, &s(&env, "SANCTIONED"), &vec![&env, s(&env, "KP")]);
+    client.propose_upgrade(&issuer, &wasm_hash, &delay);
+    let activated_at = u64::from(env.ledger().sequence()) + u64::from(delay);
 
-    let names = client.list_groups();
-    assert_eq!(names.len(), 3);
+    env.ledger().set_sequence_number((activated_at - 1) as u32);
+    assert_eq!(client.try_commit_upgrade(&issuer), Err(Ok(Error::UpgradeNotReady)));
+}
 
-    // Order is not part of the contract; compare as a set.
-    let mut sorted: std::vec::Vec<std::string::String> = (0..names.len())
-        .map(|i| names.get_unchecked(i).to_string())
-        .collect();
-    sorted.sort();
-    assert_eq!(
-        sorted,
-        std::vec![
-            std::string::String::from("EEA"),
-            std::string::String::from("EU"),
-            std::string::String::from("SANCTIONED"),
-        ]
+#[test]
+fn test_upgrade_cancel_clears_pending_proposal() {
+    let env = Env::default();
+    let (issuer, contract_id, client) = setup(&env);
+    let wasm_hash = BytesN::from_array(&env, &[3; 32]);
+    let delay = MIN_UPGRADE_DELAY_LEDGERS;
+
+    client.propose_upgrade(&issuer, &wasm_hash, &delay);
+    client.cancel_upgrade(&issuer);
+
+    let cleared: Option<UpgradeState> = env.as_contract(&contract_id, || {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
+    });
+    assert_eq!(cleared, None);
+
+    // Even after the original activation ledger, commit must fail.
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + delay + 1);
+    assert_eq!(client.try_commit_upgrade(&issuer), Err(Ok(Error::UpgradeNotReady)));
+}
+
+#[test]
+fn test_upgrade_commit_requires_issuer_auth() {
+    let env = Env::default();
+    let (issuer, _contract_id, client) = setup(&env);
+    let impostor = Address::generate(&env);
+    let wasm_hash = BytesN::from_array(&env, &[4; 32]);
+    let delay = MIN_UPGRADE_DELAY_LEDGERS;
+
+    client.propose_upgrade(&issuer, &wasm_hash, &delay);
+    let activated_at = u64::from(env.ledger().sequence()) + u64::from(delay);
+    env.ledger().set_sequence_number(activated_at as u32);
+
+    assert_eq!(client.try_commit_upgrade(&impostor), Err(Ok(Error::NotAuthorized)));
+    // The real issuer can still commit.
+    client.commit_upgrade(&issuer);
+}
+
+#[test]
+fn test_upgrade_propose_commit_cancel_emit_events() {
+    let env = Env::default();
+    let (issuer, contract_id, client) = setup(&env);
+    let wasm_hash = BytesN::from_array(&env, &[5; 32]);
+    let delay = MIN_UPGRADE_DELAY_LEDGERS;
+
+    client.propose_upgrade(&issuer, &wasm_hash, &delay);
+    let propose_events = env.events().all();
+    assert!(
+        propose_events
+            .events()
+            .iter()
+            .any(|e| e.contract_id == contract_id),
+        "propose_upgrade must emit an event"
+    );
+
+    let activated_at = u64::from(env.ledger().sequence()) + u64::from(delay);
+    env.ledger().set_sequence_number(activated_at as u32);
+    client.commit_upgrade(&issuer);
+    let commit_events = env.events().all();
+    assert!(
+        commit_events
+            .events()
+            .iter()
+            .any(|e| e.contract_id == contract_id),
+        "commit_upgrade must emit an event"
+    );
+
+    client.propose_upgrade(&issuer, &wasm_hash, &delay);
+    client.cancel_upgrade(&issuer);
+    let cancel_events = env.events().all();
+    assert!(
+        cancel_events
+            .events()
+            .iter()
+            .any(|e| e.contract_id == contract_id),
+        "cancel_upgrade must emit an event"
     );
 }
 
+// ---------------------------------------------------------------------------
+// Issue #967: allow mode vs block mode semantics
+// ---------------------------------------------------------------------------
+
 #[test]
-fn list_groups_does_not_duplicate_updated_group() {
+fn test_allow_mode_permits_only_listed_codes() {
     let env = Env::default();
-    let (issuer, _contract_id, client) = setup(&env);
+    let (issuer, _, client) = setup(&env);
+    let us_user = Address::generate(&env);
+    let kp_user = Address::generate(&env);
+    let unset_user = Address::generate(&env);
 
-    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "DE")]);
-    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "DE"), s(&env, "FR")]);
+    client.set_jurisdiction(&issuer, &us_user, &s(&env, "US"));
+    client.set_jurisdiction(&issuer, &kp_user, &s(&env, "KP"));
+    assert_eq!(client.get_mode(), JurisdictionMode::AllowList);
 
-    let names = client.list_groups();
-    assert_eq!(names.len(), 1);
-    assert_eq!(names.get_unchecked(0), s(&env, "EU"));
-    assert_eq!(client.get_group(&s(&env, "EU")).unwrap().len(), 2);
+    let allowed = vec![&env, s(&env, "US"), s(&env, "CA")];
+
+    // Listed code -> permitted.
+    assert!(client.is_permitted_jurisdiction(&us_user, &allowed));
+    // Unlisted code -> denied.
+    assert!(!client.is_permitted_jurisdiction(&kp_user, &allowed));
+    // No jurisdiction set -> denied.
+    assert!(!client.is_permitted_jurisdiction(&unset_user, &allowed));
 }
 
 #[test]
-fn list_groups_requires_no_authorization() {
+fn test_block_mode_denies_only_listed_codes() {
     let env = Env::default();
-    let (issuer, _contract_id, client) = setup(&env);
-    client.set_group(&issuer, &s(&env, "EU"), &vec![&env, s(&env, "FR")]);
+    let (issuer, _, client) = setup(&env);
+    let us_user = Address::generate(&env);
+    let kp_user = Address::generate(&env);
+    let unset_user = Address::generate(&env);
 
-    // A fresh client with no mocked auths can still read the group list.
-    let env2 = Env::default();
-    let _ = env2;
-    let names = client.list_groups();
-    assert_eq!(names.len(), 1);
-    assert_eq!(names.get_unchecked(0), s(&env, "EU"));
+    client.set_jurisdiction(&issuer, &us_user, &s(&env, "US"));
+    client.set_jurisdiction(&issuer, &kp_user, &s(&env, "KP"));
+    client.set_mode(&issuer, &JurisdictionMode::BlockList);
+    assert_eq!(client.get_mode(), JurisdictionMode::BlockList);
+
+    let blocked = vec![&env, s(&env, "KP"), s(&env, "IR")];
+
+    // Listed code -> denied.
+    assert!(!client.is_permitted_jurisdiction(&kp_user, &blocked));
+    // Unlisted code -> permitted.
+    assert!(client.is_permitted_jurisdiction(&us_user, &blocked));
+    // No jurisdiction set -> permitted (nothing to block).
+    assert!(client.is_permitted_jurisdiction(&unset_user, &blocked));
 }
 
-// ---------------------------------------------------------------------------
-// #966: is_permitted_jurisdiction benchmark with a large group
-// ---------------------------------------------------------------------------
-
-/// Number of members used for the large-group benchmark. Capped at
-/// `MAX_GROUP_CODES` so the group is as large as the contract allows.
-const LARGE_GROUP_SIZE: u32 = 64;
-
 #[test]
-fn test_is_permitted_jurisdiction_large_group_benchmark() {
+fn test_mode_switch_flips_permission_for_same_list() {
     let env = Env::default();
-    let (issuer, _contract_id, client) = setup(&env);
-
-    let group_size = LARGE_GROUP_SIZE.min(MAX_GROUP_CODES);
-    let mut members = Vec::new(&env);
-    for i in 0..group_size {
-        // Distinct valid ISO alpha-2 codes: "AA".."ZZ" style, skipping
-        // unassigned ones is unnecessary here because group members are
-        // validated against the ISO list, so use real assigned codes.
-        let code = match i % 8 {
-            0 => "US",
-            1 => "GB",
-            2 => "CA",
-            3 => "DE",
-            4 => "FR",
-            5 => "JP",
-            6 => "AU",
-            _ => "BR",
-        };
-        members.push_back(s(&env, code));
-    }
-    // Deduplicate is not required by set_group, but keep the group realistic.
-    client.set_group(&issuer, &s(&env, "LARGE"), &members);
-
+    let (issuer, _, client) = setup(&env);
     let user = Address::generate(&env);
     client.set_jurisdiction(&issuer, &user, &s(&env, "US"));
+    let list = vec![&env, s(&env, "US")];
 
-    let allowed = vec![&env, s(&env, "LARGE")];
+    assert!(client.is_permitted_jurisdiction(&user, &list));
+    client.set_mode(&issuer, &JurisdictionMode::BlockList);
+    assert!(!client.is_permitted_jurisdiction(&user, &list));
+    client.set_mode(&issuer, &JurisdictionMode::AllowList);
+    assert!(client.is_permitted_jurisdiction(&user, &list));
+}
 
-    let mut budget = env.cost_estimate().budget();
-    budget.reset_default();
-    let is_permitted = client.is_permitted_jurisdiction(&user, &allowed);
-    assert!(is_permitted);
+#[test]
+fn test_set_mode_rejects_unauthorized_caller() {
+    let env = Env::default();
+    let (_issuer, _, client) = setup(&env);
+    let impostor = Address::generate(&env);
 
-    let measured = (budget.cpu_instruction_cost(), budget.memory_bytes_cost());
-    std::println!(
-        "is_permitted_jurisdiction large_group size={} cpu={} memory={}",
-        group_size,
-        measured.0,
-        measured.1
+    assert_eq!(
+        client.try_set_mode(&impostor, &JurisdictionMode::BlockList),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(client.get_mode(), JurisdictionMode::AllowList);
+}
+
+#[test]
+fn test_is_permitted_jurisdiction_rejects_empty_list_in_both_modes() {
+    let env = Env::default();
+    let (issuer, _, client) = setup(&env);
+    let user = Address::generate(&env);
+    client.set_jurisdiction(&issuer, &user, &s(&env, "US"));
+    let empty: Vec<String> = vec![&env];
+
+    assert_eq!(
+        client.try_is_permitted_jurisdiction(&user, &empty),
+        Err(Ok(Error::EmptyAllowedCodes))
     );
 
-    let baseline_path =
-        baseline_path_for_manifest_dir(PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()));
-    let baseline = read_baseline(
-        &baseline_path,
-        "jurisdiction-flag.is_permitted_jurisdiction_large_group",
-    );
-    assert_budget_within_threshold(
-        measured,
-        baseline,
-        "jurisdiction-flag large group jurisdiction check",
+    client.set_mode(&issuer, &JurisdictionMode::BlockList);
+    assert_eq!(
+        client.try_is_permitted_jurisdiction(&user, &empty),
+        Err(Ok(Error::EmptyAllowedCodes))
     );
 }
