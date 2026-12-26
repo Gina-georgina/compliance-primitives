@@ -229,6 +229,18 @@ pub struct ModeSet {
     pub mode: JurisdictionMode,
 }
 
+/// Emitted when the per-address jurisdiction-change cooldown is updated via
+/// `set_jurisdiction_cooldown`.
+#[contractevent]
+pub struct JurisdictionCooldownSet {
+    #[topic]
+    pub issuer: Address,
+    /// The newly configured cooldown in ledgers (`0` = disabled).
+    pub ledgers: u32,
+    /// The cooldown in ledgers before this call (`0` if none was set).
+    pub previous: u32,
+}
+
 /// Emitted whenever a jurisdiction flag is set.
 #[contractevent]
 pub struct JurisdictionSet {
@@ -751,12 +763,23 @@ impl JurisdictionFlag {
         issuer: Address,
         ledgers: u32,
     ) -> Result<(), Error> {
-        require_issuer(&env, &issuer)?;
+        Self::require_issuer(&env, &issuer)?;
+        let previous: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Cooldown)
+            .unwrap_or(0);
         if ledgers == 0 {
             env.storage().instance().remove(&DataKey::Cooldown);
         } else {
             env.storage().instance().set(&DataKey::Cooldown, &ledgers);
         }
+        JurisdictionCooldownSet {
+            issuer,
+            ledgers,
+            previous,
+        }
+        .publish(&env);
         Ok(())
     }
 

@@ -2923,3 +2923,113 @@ fn test_previous_release_wasm_upgrade_preserves_state() {
     client.add_to_allowlist(&admin, &bob, &None);
     assert!(client.is_allowed(&bob));
 }
+
+// ─── AllowlistEntryExpired view helper (#947) ────────────────────────────────
+
+#[test]
+fn test_allowlist_entry_expired_filters_by_expiry_window() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let inside = Address::generate(&env);
+    let boundary = Address::generate(&env);
+    let outside = Address::generate(&env);
+    let no_expiry = Address::generate(&env);
+
+    client.add_to_allowlist_until(&admin, &inside, &1_100);
+    client.add_to_allowlist_until(&admin, &boundary, &1_200);
+    client.add_to_allowlist_until(&admin, &outside, &1_500);
+    client.add_to_allowlist(&admin, &no_expiry, &None);
+
+    let page = client.allowlist_entry_expired(&1_000, &1_200, &0, &10);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.entries.len(), 2);
+    for entry in page.entries.iter() {
+        assert!(entry.address == inside || entry.address == boundary);
+        assert_ne!(entry.address, outside);
+        assert_ne!(entry.address, no_expiry);
+    }
+}
+
+#[test]
+fn test_allowlist_entry_expired_excludes_entries_without_expiry() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let permanent = Address::generate(&env);
+    client.add_to_allowlist(&admin, &permanent, &None);
+
+    let page = client.allowlist_entry_expired(&0, &u32::MAX, &0, &10);
+    assert_eq!(page.total, 0);
+    assert!(page.entries.is_empty());
+}
+
+#[test]
+fn test_allowlist_entry_expired_returns_empty_when_no_entries_in_window() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &5_000);
+
+    let page = client.allowlist_entry_expired(&1_000, &2_000, &0, &10);
+    assert_eq!(page.total, 0);
+    assert!(page.entries.is_empty());
+}
+
+#[test]
+fn test_allowlist_entry_expired_paginates_with_limit_and_cursor() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let mut expected = Vec::new(&env);
+    for i in 0..5u32 {
+        let addr = Address::generate(&env);
+        client.add_to_allowlist_until(&admin, &addr, &(1_100 + i));
+        expected.push_back(addr);
+    }
+
+    let first = client.allowlist_entry_expired(&1_000, &2_000, &0, &2);
+    assert_eq!(first.total, 5);
+    assert_eq!(first.entries.len(), 2);
+    assert_eq!(first.next_cursor, Some(2));
+
+    let second = client.allowlist_entry_expired(&1_000, &2_000, &2, &2);
+    assert_eq!(second.total, 5);
+    assert_eq!(second.entries.len(), 2);
+    assert_eq!(second.next_cursor, Some(4));
+
+    let last = client.allowlist_entry_expired(&1_000, &2_000, &4, &2);
+    assert_eq!(last.total, 5);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.next_cursor, None);
+
+    // Every entry is reported exactly once across the pages.
+    let mut seen = Vec::new(&env);
+    for entry in first.entries.iter().chain(second.entries.iter()).chain(last.entries.iter()) {
+        seen.push_back(entry.address.clone());
+    }
+    assert_eq!(seen.len(), 5);
+    for addr in expected.iter() {
+        assert!(seen.contains(addr));
+    }
+}
+
+#[test]
+fn test_allowlist_entry_expired_cursor_past_end_returns_empty_page() {
+    let env = Env::default();
+    let (admin, _token_id, _contract_id, client) = setup(&env);
+    env.ledger().set_sequence_number(1_000);
+
+    let alice = Address::generate(&env);
+    client.add_to_allowlist_until(&admin, &alice, &1_100);
+
+    let page = client.allowlist_entry_expired(&1_000, &2_000, &10, &5);
+    assert_eq!(page.total, 1);
+    assert!(page.entries.is_empty());
+    assert_eq!(page.next_cursor, None);
+}
