@@ -26,6 +26,13 @@ memory = 1
 cpu = 97748
 memory = 37138
 
+# is_permitted_jurisdiction with the group filled to MAX_GROUP_CODES members
+# (worst-case linear scan over the group's jurisdiction codes). Measured by
+# `cargo test -p jurisdiction-flag bench_is_permitted_jurisdiction_large_group -- --nocapture`.
+[jurisdiction-flag.is_permitted_jurisdiction_large_group]
+cpu = 1
+memory = 1
+
 [policy-engine.evaluate]
 cpu = 1
 memory = 1
