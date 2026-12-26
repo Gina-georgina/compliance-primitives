@@ -14,7 +14,7 @@ denylist-gate = { path = "../contracts/denylist-gate" }
 jurisdiction-flag = { path = "../contracts/jurisdiction-flag" }
 circuit-breaker = { path = "../contracts/circuit-breaker" }
 policy-engine = { path = "../contracts/policy-engine" }
-multisig-admin = { path = "../contracts/multisig-admin" }
+allowlist-token = { path = "../contracts/allowlist-token" }
 
 # Standalone workspace: cargo-fuzz needs nightly and must not join the
 # root workspace's resolver or lockfile.
@@ -57,8 +57,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "multisig_admin_weighted_sequences"
-path = "fuzz_targets/multisig_admin_weighted_sequences.rs"
+name = "allowlist_token_transfer_with_proof"
+path = "fuzz_targets/allowlist_token_transfer_with_proof.rs"
 test = false
 doc = false
 bench = false

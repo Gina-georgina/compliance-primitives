@@ -19,7 +19,7 @@ This repo has two fuzzing layers:
 | `jurisdiction_multicode_add_remove_sequences`  | `contracts/jurisdiction-flag/src/fuzz.rs` (`fuzz_jurisdiction_multicode_add_remove_sequences`) |
 | `circuit_breaker_guardian_sequences`           | `contracts/circuit-breaker/src/fuzz.rs` (`fuzz_circuit_breaker_guardian_sequences`) |
 | `policy_engine_named_policy_sequences`         | none (libFuzzer only; covers the named-policy API)            |
-| `multisig_admin_weighted_sequences`            | none (libFuzzer only; covers weighted signer voting)          |
+| `allowlist_token_transfer_with_proof`          | `contracts/allowlist-token/src/fuzz.rs` (`fuzz_transfer_with_proof_*`) |
 
 Setup (once):
 
@@ -36,7 +36,7 @@ cargo +nightly fuzz run jurisdiction_set_get_sequences -- -runs=1000
 cargo +nightly fuzz run jurisdiction_multicode_add_remove_sequences -- -runs=1000
 cargo +nightly fuzz run circuit_breaker_guardian_sequences -- -runs=1000
 cargo +nightly fuzz run policy_engine_named_policy_sequences -- -runs=1000
-cargo +nightly fuzz run multisig_admin_weighted_sequences -- -runs=1000
+cargo +nightly fuzz run allowlist_token_transfer_with_proof -- -runs=1000
 ```
 
 Run until stopped (no `-runs` limit) or add `-max_total_time=300` for a
@@ -66,13 +66,15 @@ each chunk is one contract operation. Chunks beyond the per-target op cap
   compared against `get_policy` after every op, and every error must be the
   documented one (`PolicyAlreadyExists`, `PolicyNotFound`,
   `MaxDepthExceeded`, `IndexOutOfBounds`).
-- `multisig_admin_weighted_sequences`: 4 bytes per op. `b0 % 6` = add signer /
-  remove signer / set signer weight / set threshold / propose / approve,
-  `b1 % 5` = signer index, `b2` = weight or threshold argument (bounded to the
-  contract's maximum), `b3 % 3` = proposal index. A per-proposal approval
-  weight model is compared against the contract after every op, and every
-  error must be the documented one (unknown signer, duplicate signer,
-  threshold above total weight, already approved, proposal not found).
+- `allowlist_token_transfer_with_proof`: variable-width chunks. Each chunk
+  starts with a 1-byte tag: `0` = root (32 bytes), `1` = proof (1-byte
+  length `n`, then `n` 32-byte sibling hashes), `2` = leaf (32 bytes),
+  `3` = amount (16 bytes, little-endian `i128`). Chunks are decoded in order
+  and the last root / proof / leaf / amount seen is used for the
+  `transfer_with_proof` call; missing fields fall back to defaults. Truncated
+  chunks are ignored. Invariants checked: no panic on any input, only the
+  documented errors are returned, and the underlying token is called only
+  when the proof verifies against the root and the leaf is allowlisted.
 
 ### Extending a target
 
@@ -289,6 +291,30 @@ FUZZ_ITERATIONS=2000 FUZZ_OPS=64 \
 Run this after non-trivial changes to `transfer`, `is_allowed`,
 `add_to_allowlist`, or `remove_from_allowlist`, or as part of a release
 checklist.
+
+### Merkle proof transfers (`#952`)
+
+Harness: `contracts/allowlist-token/src/fuzz.rs` (`fuzz_transfer_with_proof_*`)
+
+Random proofs, roots, leaves, and amounts are fed to `transfer_with_proof`
+against the `CountingToken` double. Invariants checked after every step:
+
+1. **No panic** — arbitrary proof lengths and malformed proofs never panic.
+2. **Documented errors only** — failures surface as the documented contract
+   errors, never an unexpected panic or trap.
+3. **Forward only on valid proof** — the underlying token is called only when
+   the proof verifies against the root, the leaf is allowlisted at call time,
+   the contract is unpaused, and the amount is non-negative.
+
+```sh
+cargo test -p allowlist-token fuzz_transfer_with_proof -- --nocapture
+
+FUZZ_ITERATIONS=2000 FUZZ_OPS=64 \
+  cargo test -p allowlist-token fuzz_transfer_with_proof -- --nocapture
+```
+
+Defaults: `FUZZ_ITERATIONS=128`, `FUZZ_OPS=24`. Failures print the failing
+`seed`.
 
 ## compliance-aggregator (`#380`)
 
