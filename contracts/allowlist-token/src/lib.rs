@@ -48,34 +48,31 @@
 //! offline or in cold storage and a relayer pays the fees; use the direct
 //! path (`admin.require_auth()`) whenever the admin can sign the transaction
 //! itself.
-//! `allowlist-token` is a Soroban contract that wraps an existing
-//! SEP-41 token and only permits `transfer` calls between two addresses that
-//! are both present on an on-chain allowlist.
-//!
-//! **Purpose**: give issuers of permissioned tokens (e.g. RWA or regulated
-//! stablecoins) a drop-in gate that blocks transfers to or from addresses
-//! that haven't cleared KYC/onboarding, without modifying the underlying
-//! token contract's own logic.
-//!
-//! **Composition**: deploy this contract in front of an issuer's real token
-//! and point clients at it instead of the underlying token — cleared
-//! transfers are forwarded on via a cross-contract call.
-//!
-//! **Roles**: there is a single privileged role, `admin`. Both
-//! `add_to_allowlist` and `remove_from_allowlist` are admin-only, and this
-//! contract has no compliance-officer role (that role exists only on
-//! `denylist-gate` and `jurisdiction-flag`). If an "officers may revoke but not
-//! grant" split is ever wanted here, it must be added deliberately, with
-//! `add_to_allowlist` staying admin-only.
 #![no_std]
 
 #[cfg(test)]
 #[macro_use]
 extern crate std;
 
+mod admin;
+mod allowlist;
+mod limits;
+mod merkle;
+
+pub use admin::{
+    AdminProposed, AdminTransferred, ComplianceOfficerRevoked, ComplianceOfficerSet,
+    DelegatedAdminKeySet, Metadata, Paused, Unpaused, UpgradeCancelled, UpgradeCommitted,
+    UpgradeProposed, UpgradeState, MIN_UPGRADE_DELAY_LEDGERS,
+};
+pub use allowlist::{
+    AllowAdd, AllowRemove, AllowlistEntry, AllowlistEntryInfo, AllowlistProvenance, MAX_BATCH_SIZE,
+};
+pub use limits::{MaxBalanceSet, MAX_MERKLE_PROOF_LEN};
+pub use merkle::AllowlistRootSet;
+
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contractmeta, contracttype, token,
-    Address, Bytes, BytesN, Env, String, Vec,
+    contract, contracterror, contractimpl, contractmeta, contracttype, Address, BytesN, Env, String,
+    Vec,
 };
 
 contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -104,7 +101,7 @@ pub const INSTANCE_TTL_EXTEND_TO: u32 = ttl_policy::TTL_EXTEND_TO; // ~90 days
 
 #[contracttype]
 #[derive(Clone)]
-enum DataKey {
+pub(crate) enum DataKey {
     /// The admin address, set once in `initialize`. Instance storage.
     Admin,
     /// Optional compliance officer, who may revoke allowlist entries. Instance storage.
@@ -146,219 +143,6 @@ enum DataKey {
     AllowedProvenance(Address),
 }
 
-#[contracttype]
-#[derive(Clone)]
-pub struct AllowlistEntry {
-    pub expiration_ledger: Option<u32>,
-}
-
-/// Approval record for an allowlist entry: the admin that approved it and the
-/// ledger it was approved at. Stored under `DataKey::AllowedProvenance`.
-#[contracttype]
-#[derive(Clone)]
-pub struct AllowlistProvenance {
-    pub added_by: Address,
-    pub added_at_ledger: u32,
-}
-
-/// Allowlist entry as returned by `get_allowlist_entry`: the stored expiry
-/// plus approval provenance. `added_by` and `added_at_ledger` are `None` for
-/// entries approved before provenance was recorded.
-#[contracttype]
-#[derive(Clone)]
-pub struct AllowlistEntryInfo {
-    pub expiration_ledger: Option<u32>,
-    pub added_by: Option<Address>,
-    pub added_at_ledger: Option<u32>,
-}
-
-#[contractevent]
-pub struct AllowAdd {
-    #[topic]
-    pub address: Address,
-    /// Admin or compliance officer that authorized the change.
-    pub by: Address,
-}
-
-#[contractevent]
-pub struct AllowRemove {
-    #[topic]
-    pub address: Address,
-    /// Admin or compliance officer that authorized the change.
-    pub by: Address,
-}
-
-/// Emitted when an admin extends the expiration of an existing allowlist entry.
-#[contractevent]
-pub struct AllowRenew {
-    #[topic]
-    pub address: Address,
-    /// Admin that authorized the renewal.
-    pub by: Address,
-    /// New expiration ledger for the entry.
-    pub new_until: u32,
-}
-
-/// Emitted when `set_max_holders` changes the holder cap. `max` is `None`
-/// when the cap is cleared (unlimited).
-#[contractevent]
-pub struct MaxHoldersSet {
-    #[topic]
-    pub admin: Address,
-    pub old_max: Option<u32>,
-    pub new_max: Option<u32>,
-}
-
-/// Emitted when an admin or compliance officer freezes `address`.
-#[contractevent]
-pub struct AddressFrozen {
-    #[topic]
-    pub caller: Address,
-    #[topic]
-    pub address: Address,
-}
-
-/// Emitted when an admin or compliance officer unfreezes `address`.
-#[contractevent]
-pub struct AddressUnfrozen {
-    #[topic]
-    pub caller: Address,
-    #[topic]
-    pub address: Address,
-}
-
-/// Emitted when the admin claws back `amount` of the underlying token from `from`.
-#[contractevent]
-pub struct Clawback {
-    #[topic]
-    pub admin: Address,
-    #[topic]
-    pub from: Address,
-    pub amount: i128,
-}
-
-#[contractevent]
-pub struct Blocked {
-    #[topic]
-    pub from: Address,
-    #[topic]
-    pub to: Address,
-    pub amount: i128,
-}
-
-#[contractevent]
-pub struct AdminTransferred {
-    #[topic]
-    pub old_admin: Address,
-    #[topic]
-    pub new_admin: Address,
-}
-
-#[contractevent]
-pub struct AdminProposed {
-    #[topic]
-    pub current: Address,
-    #[topic]
-    pub proposed: Address,
-}
-
-#[contractevent]
-pub struct UpgradeProposed {
-    #[topic]
-    pub admin: Address,
-    pub new_wasm: BytesN<32>,
-    pub activated_at: u64,
-}
-
-#[contractevent]
-pub struct UpgradeCancelled {
-    #[topic]
-    pub admin: Address,
-}
-
-#[contractevent]
-pub struct UpgradeCommitted {
-    #[topic]
-    pub admin: Address,
-    pub new_wasm: BytesN<32>,
-}
-
-/// Emitted when `set_compliance_officer` assigns the compliance-officer role.
-/// `previous` is the officer being replaced, if one was assigned.
-#[contractevent]
-pub struct ComplianceOfficerSet {
-    #[topic]
-    pub admin: Address,
-    #[topic]
-    pub officer: Address,
-    pub previous: Option<Address>,
-}
-
-/// Emitted when `revoke_compliance_officer` clears the compliance-officer role.
-/// `previous` is the officer that was revoked, if one was assigned.
-#[contractevent]
-pub struct ComplianceOfficerRevoked {
-    #[topic]
-    pub admin: Address,
-    pub previous: Option<Address>,
-}
-
-/// Emitted when `set_delegated_admin_key` registers or rotates the ed25519
-/// key that may authorize delegated admin actions.
-#[contractevent]
-pub struct DelegatedAdminKeySet {
-    #[topic]
-    pub admin: Address,
-    pub previous: Option<BytesN<32>>,
-    pub pubkey: BytesN<32>,
-}
-
-/// Emitted when a max-balance limit changes. `address` is `None` for the
-/// global limit and `Some(holder)` for a per-address limit. `limit` is `None`
-/// when the limit is removed.
-#[contractevent]
-pub struct MaxBalanceSet {
-    #[topic]
-    pub admin: Address,
-    pub address: Option<Address>,
-    pub limit: Option<i128>,
-}
-
-/// Emitted when `set_allowlist_root` publishes a new proof-mode allowlist root.
-#[contractevent]
-pub struct AllowlistRootSet {
-    #[topic]
-    pub admin: Address,
-    pub root: BytesN<32>,
-}
-
-#[contractevent]
-pub struct Paused {
-    #[topic]
-    pub admin: Address,
-}
-
-#[contractevent]
-pub struct Unpaused {
-    #[topic]
-    pub admin: Address,
-}
-
-#[contracttype]
-#[derive(Clone)]
-pub struct Metadata {
-    pub version: String,
-    pub admin: Address,
-}
-
-/// Delayed upgrade proposal state.
-#[contracttype]
-#[derive(Clone)]
-pub struct UpgradeState {
-    pub new_wasm: BytesN<32>,
-    pub activated_at: u64,
-}
-
 /// Current on-chain schema version for this contract instance.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -389,9 +173,6 @@ pub struct CheckResult {
     pub allowed: bool,
     pub code: u32,
 }
-
-/// Minimum upgrade review window, approximately one day at five seconds per ledger.
-pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = ttl_policy::MIN_UPGRADE_DELAY_LEDGERS;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
