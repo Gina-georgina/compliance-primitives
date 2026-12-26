@@ -1722,3 +1722,68 @@ fn test_e2e_freeze_state_short_circuits_all_checks() {
     let (all_passed, _) = client.check_address(&alice, &allowed);
     assert!(all_passed, "passes after unfreeze");
 }
+
+// ---------------------------------------------------------------------------
+// Benchmark: batch_check at MAX_BATCH_SIZE (#944)
+//
+// Measures the Soroban simulated resource cost of a single `batch_check`
+// invocation carrying exactly `MAX_BATCH_SIZE` addresses, and compares it
+// against the default per-invocation Soroban resource limits. This answers
+// whether the maximum batch fits within default resource limits.
+//
+// Run with `cargo test -p compliance-aggregator bench_batch_check_max_batch_size -- --nocapture`
+// to see the measured CPU instructions and memory bytes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bench_batch_check_max_batch_size() {
+    let env = Env::default();
+    let (_gate_admin, _gate_id, flag_issuer, flag_id, _agg_admin, _agg_id, client) = setup_all(&env);
+
+    let allowed = us_vec(&env);
+    let mut addresses: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&env);
+    for _ in 0..ComplianceAggregator::MAX_BATCH_SIZE {
+        let addr = Address::generate(&env);
+        set_jurisdiction(&env, &flag_id, &flag_issuer, &addr, "US");
+        addresses.push_back(addr);
+    }
+    assert_eq!(addresses.len(), ComplianceAggregator::MAX_BATCH_SIZE);
+
+    // Reset the budget immediately before the measured invocation so the
+    // numbers reflect only `batch_check` itself.
+    let mut budget = env.cost_estimate().budget();
+    budget.reset_default();
+    let results = client.batch_check(&addresses, &allowed);
+    let cpu = budget.cpu_instruction_cost();
+    let memory = budget.memory_bytes_cost();
+
+    assert_eq!(results.len(), ComplianceAggregator::MAX_BATCH_SIZE);
+    assert!(results.iter().all(|passed| passed));
+
+    // Default Soroban per-invocation resource limits (see soroban-env-host
+    // `DEFAULT_CPU_INSN_LIMIT` / `DEFAULT_MEM_BYTES_LIMIT`).
+    const DEFAULT_CPU_INSN_LIMIT: u64 = 100_000_000;
+    const DEFAULT_MEM_BYTES_LIMIT: u64 = 40 * 1024 * 1024;
+
+    std::println!(
+        "\n=== batch_check at MAX_BATCH_SIZE ({}) ===\n\
+         CPU instructions: {cpu} / {DEFAULT_CPU_INSN_LIMIT} ({:.2}% of default limit)\n\
+         Memory bytes:     {memory} / {DEFAULT_MEM_BYTES_LIMIT} ({:.2}% of default limit)\n\
+         Fits within default limits: cpu={} memory={}\n\
+         ==========================================",
+        ComplianceAggregator::MAX_BATCH_SIZE,
+        cpu as f64 / DEFAULT_CPU_INSN_LIMIT as f64 * 100.0,
+        memory as f64 / DEFAULT_MEM_BYTES_LIMIT as f64 * 100.0,
+        cpu <= DEFAULT_CPU_INSN_LIMIT,
+        memory <= DEFAULT_MEM_BYTES_LIMIT,
+    );
+
+    assert!(
+        cpu <= DEFAULT_CPU_INSN_LIMIT,
+        "batch_check at MAX_BATCH_SIZE CPU ({cpu}) exceeds default limit ({DEFAULT_CPU_INSN_LIMIT})"
+    );
+    assert!(
+        memory <= DEFAULT_MEM_BYTES_LIMIT,
+        "batch_check at MAX_BATCH_SIZE memory ({memory}) exceeds default limit ({DEFAULT_MEM_BYTES_LIMIT})"
+    );
+}

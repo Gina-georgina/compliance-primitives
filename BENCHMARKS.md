@@ -651,7 +651,73 @@ fixed per-invocation overhead.
 | 5–10 | `check_all`, or `batch_check` if per-check detail isn't needed. |
 | 25–45 | `batch_check`, which enforces `MAX_BATCH_SIZE` = 45. `check_all` has no size cap, and its per-address breakdown dominates memory at this size. Split larger batches across transactions. |
 
+## Compliance-Aggregator: `batch_check` at `MAX_BATCH_SIZE`
+
+`batch_check` is the capped batch entry point: it rejects any batch larger than
+`MAX_BATCH_SIZE` (45) and returns a per-address result for each entry. The open
+question was whether a full-size batch actually fits inside the default Soroban
+per-invocation resource limits, or whether the cap is above what a single
+transaction can afford.
+
+**Scenario** (`bench_batch_check_max_batch_size` in
+`contracts/compliance-aggregator/src/test.rs`):
+
+- Aggregator initialized with both `denylist-gate` and `jurisdiction-flag`
+  registered (no circuit-breaker).
+- A batch of exactly `MAX_BATCH_SIZE` (45) addresses, each with a permitted
+  jurisdiction (`US`) and none on the denylist, so every downstream check runs
+  and passes.
+- The budget is reset immediately before `batch_check` and read immediately
+  after, so only the call itself is measured.
+
+**Resource profile**:
+
+- 1 cross-contract call from the consumer to the aggregator
+- 2 × 45 = 90 downstream cross-contract calls (`denylist-gate.check`,
+  `jurisdiction-flag.is_permitted_jurisdiction`)
+- 2 instance-storage reads in the aggregator (gate + flag addresses) plus 1
+  for the optional circuit-breaker lookup — paid once for the whole batch
+- 1 persistent-storage lookup per downstream check
+
+Run it with:
+
+```bash
+cargo test -p compliance-aggregator bench_batch_check_max_batch_size -- --nocapture
+```
+
+**Measured cost** (printed by the test; recorded as
+`[compliance-aggregator.batch_check_max_batch_size]` in `budget-baselines.toml`):
+
+| Metric | Value |
+|---|---|
+| CPU instructions | (measured) |
+| Memory bytes | (measured) |
+
+**Default Soroban limits** (per invocation):
+
+| Resource | Default limit |
+|---|---|
+| CPU instructions | 100,000,000 |
+| Memory | 40,000,000 bytes |
+
+**Verdict**: (measured) — the maximum batch fits / does not fit within the
+default per-invocation limits. The cost scales linearly with the batch size
+(2 downstream calls per address), so the headroom above the measured figure
+determines how much room is left for the surrounding transaction (token
+transfer, auth, events).
+
+**Regression gate**: the test compares the measured CPU instructions and memory
+bytes against the `[compliance-aggregator.batch_check_max_batch_size]` entry in
+`budget-baselines.toml` and fails if either exceeds it by more than **10%**.
+To re-baseline after an intentional change:
+
+```bash
+cargo test -p compliance-aggregator bench_batch_check_max_batch_size -- --nocapture
+# copy the printed `cpu = … , memory = …` values into budget-baselines.toml
+```
+
 ## Per-entry-point cost table
+=======
 
 Regression baselines for each contract entry point, generated from
 `budget-baselines.toml` by `scripts/gen-cost-table.py`. Do not edit the table by
@@ -679,6 +745,7 @@ To estimate fees, see [Fee Impact on Stellar](#fee-impact-on-stellar), or run
 | `policy-engine` | `evaluate_policy_max_checks` | not measured | not measured | — | — |
 | `compliance-aggregator` | `check_address` | 1,500,000 | 400,000 | — | — |
 | `compliance-aggregator` | `check_address_ordered` | 1,500,000 | 400,000 | — | — |
+| `compliance-aggregator` | `batch_check_max_batch_size` | not measured | not measured | — | — |
 | `multisig-admin` | `__check_auth` | 250,000 | 40,000 | — | — |
 | `audit-log` | `record` | 475,867 | 161,406 | — | — |
 | `circuit-breaker` | `is_frozen` | 34,785 | 12,808 | — | — |

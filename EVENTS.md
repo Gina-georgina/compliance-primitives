@@ -105,6 +105,38 @@ data   : { "by": <Address> }
 | `address` | `Address` | topic | Address removed from the allowlist |
 | `by` | `Address` | data | Admin or compliance officer that authorized the change |
 
+#### `AllowRenew`
+
+Emitted when `renew_allowlist_entry(admin, addr, new_until)` extends the
+expiry of an existing allowlist entry. Calls with a `new_until` in the past
+are rejected and emit nothing.
+
+```
+topics : ["allow_renew", <address: Address>]
+data   : { "new_until": <u64> }
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `address` | `Address` | topic | Address whose allowlist entry was renewed |
+| `new_until` | `u64` | data | New expiry timestamp (ledger timestamp) for the entry |
+
+#### `MaxHoldersSet`
+
+Emitted when the admin changes the maximum number of allowlist holders via
+`set_max_holders(admin, new_max)`.
+
+```
+topics : ["max_holders_set", <admin: Address>]
+data   : { "old_max": <u32>, "new_max": <u32> }
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `admin` | `Address` | topic | Admin that changed the cap |
+| `old_max` | `u32` | data | Maximum holder count before the call |
+| `new_max` | `u32` | data | Maximum holder count after the call |
+
 #### `AddressFrozen`
 
 Emitted when the admin or compliance officer calls `freeze(caller, address)`.
