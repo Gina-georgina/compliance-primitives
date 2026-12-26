@@ -12,24 +12,123 @@ consult the root.
 
 ## Hash encoding
 
-All hashes are SHA-256.
+All hashes are SHA-256. Off-chain tooling must reproduce exactly the preimages
+below, byte for byte, or proofs will not verify.
 
-- **Leaf** for an address: `sha256(0x00 || S)`, where `S` is the address's
-  StrKey string as ASCII bytes (`G...` for accounts, `C...` for contracts).
-- **Internal node** for children `a` and `b` (each 32 bytes):
-  let `lo` be the lexicographically smaller and `hi` the larger.
-  `node = sha256(0x01 || lo || hi)`.
-- **Proof**: the sibling hash at each level, from the leaf upward, as a
-  `Vec<BytesN<32>>`. A proof may have at most `MAX_MERKLE_PROOF_LEN` (32) entries.
-- **Verification**: start from the leaf hash, fold each sibling through the
-  node function, and compare the result with the stored root.
+### Leaf preimage
 
-The `0x00` and `0x01` prefixes separate leaves from internal nodes, so an
-internal node cannot be passed off as a leaf. Sorting each pair means proofs
-carry no left/right position bits.
+For an address `A`, let `S` be its StrKey string encoded as ASCII bytes
+(`G...` for accounts, `C...` for contracts). The leaf hash is:
+
+```
+leaf(A) = SHA-256( 0x00 || S )
+```
+
+The single leading byte `0x00` is a domain-separation tag. `S` is the StrKey
+text, not the raw 32-byte ed25519 public key and not the decoded payload.
+
+### Node preimage
+
+For two child hashes `a` and `b` (each 32 bytes), let `lo` be the
+lexicographically smaller of the two byte strings and `hi` the larger. The
+parent hash is:
+
+```
+node(a, b) = SHA-256( 0x01 || lo || hi )
+```
+
+The leading byte `0x01` is the internal-node domain-separation tag. Because
+the pair is sorted before hashing, a proof carries no left/right position
+bits: the verifier re-sorts at every level.
+
+### Proof ordering and verification
+
+A proof is a `Vec<BytesN<32>>` of sibling hashes ordered **from the leaf
+upward**: entry `0` is the sibling of the leaf, entry `1` is the sibling of
+the leaf's parent, and so on. A proof may have at most
+`MAX_MERKLE_PROOF_LEN` (32) entries; longer proofs are rejected.
+
+Verification starts from `cur = leaf(address)` and folds each sibling `s` in
+order:
+
+```
+for s in proof:
+    cur = node(cur, s)
+accept iff cur == stored_root
+```
+
+### Odd-node promotion
 
 An odd node at any level is promoted unchanged to the next level. It is not
-hashed with a duplicate of itself.
+hashed with a duplicate of itself, and it contributes no proof entry at that
+level.
+
+### Why the prefixes matter
+
+The `0x00` and `0x01` prefixes separate leaves from internal nodes, so an
+internal node cannot be passed off as a leaf (and vice versa). Sorting each
+pair means proofs carry no left/right position bits.
+
+## Worked example
+
+Four holders, in this order after de-duplication:
+
+```
+A0 = GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+A1 = GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB2S
+A2 = GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC4N
+A3 = GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD6K
+```
+
+(These are illustrative StrKey-shaped strings; substitute your own and
+recompute.)
+
+1. Compute the four leaves with `SHA-256(0x00 || S)`:
+
+```
+L0 = leaf(A0)
+L1 = leaf(A1)
+L2 = leaf(A2)
+L3 = leaf(A3)
+```
+
+2. Pair them level by level with `node(a, b) = SHA-256(0x01 || lo || hi)`:
+
+```
+N01 = node(L0, L1)
+N23 = node(L2, L3)
+```
+
+3. One hash remains, the root:
+
+```
+root = node(N01, N23)
+```
+
+4. Publish it with `set_allowlist_root(admin, root)`.
+
+5. The proof for `A0` is `[L1, N23]`:
+
+```
+cur = leaf(A0)          // == L0
+cur = node(cur, L1)     // == N01
+cur = node(cur, N23)    // == root
+```
+
+`is_allowed_with_proof(A0, [L1, N23])` returns `true`; the same proof for any
+other address returns `false`.
+
+6. The proof for `A2` is `[L3, N01]`:
+
+```
+cur = leaf(A2)          // == L2
+cur = node(cur, L3)     // == N23
+cur = node(cur, N01)    // == root
+```
+
+Note that the sibling order in the proof is always leaf-upward, regardless of
+whether the sibling is the smaller or larger hash; the verifier sorts each
+pair itself.
 
 ## Generating a root (off-chain)
 

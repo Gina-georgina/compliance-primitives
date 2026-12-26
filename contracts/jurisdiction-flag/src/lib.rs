@@ -38,14 +38,24 @@
 //! change for an address within `cooldown` ledgers of its previous change is
 //! rejected with `Error::JurisdictionCooldownActive`. Removals are exempt.
 //!
+//! **Groups**: the issuer can define named jurisdiction groups (e.g. `EU`)
+//! with `set_group`; a group name may then be passed in `allowed_codes` to
+//! `is_permitted_jurisdiction`. `get_group(name)` returns a group's members
+//! and `list_groups()` enumerates every defined group name (bounded by
+//! [`MAX_GROUPS`]).
+//!
 //! **Callers**: the configured issuer or compliance officer may call
 //! `set_jurisdiction`, `set_jurisdiction_until`, `add_jurisdiction`, and
 //! `set_multiple_jurisdictions`; only the issuer may call
 //! removal, pause, and timelocked upgrade operations.
 //! `set_jurisdiction` / `get_jurisdiction` remain single-code conveniences.
-//! Use `add_jurisdiction`, `remove_jurisdiction`, and `list_jurisdictions`
+//! Use `add_jurisdiction`, `remove_jurisdiction`, and `get_jurisdictions`
 //! for the multi-code model. Any contract or off-chain client can read codes
 //! and call `is_permitted_jurisdiction(address, allowed_codes)` directly.
+//!
+//! **View naming (#987)**: read-only accessors follow the `get_*` convention
+//! (`get_issuer`, `get_jurisdictions`, `get_mode`, …). Predicates keep their
+//! `is_*` prefix (`is_permitted_jurisdiction`, `is_compliant`).
 #![no_std]
 
 #[cfg(test)]
@@ -53,9 +63,31 @@
 extern crate std;
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contractmeta, contracttype, Address,
-    BytesN, Env, String, Vec,
+    contract, contractimpl, contractmeta, Address, BytesN, Env, String, Vec,
 };
+
+mod admin;
+mod storage;
+mod types;
+mod validation;
+
+pub use types::{
+    CheckResult, ComplianceOfficerRevoked, ComplianceOfficerSet, DataKey, Error, GroupSet,
+    IssuerProposalCancelled, IssuerProposed, IssuerTransferred, JurisdictionExpired,
+    JurisdictionMode, JurisdictionRemoved, JurisdictionSet, ModeSet, Paused, Unpaused,
+    UpgradeState, CHECK_CODE_NO_JURISDICTION, CHECK_CODE_OK, COMPLIANCE_CHECK_INTERFACE_VERSION,
+    INSTANCE_TTL_EXTEND_TO, INSTANCE_TTL_THRESHOLD, MAX_BATCH_SIZE, MAX_CODES_PER_ADDRESS,
+    MAX_GROUP_CODES, MAX_GROUP_NAME_LEN, MIN_UPGRADE_DELAY_LEDGERS,
+};
+pub use validation::ISO_3166_1_BITMAP;
+
+use admin::{reject_if_paused, require_compliance_authority, require_issuer};
+use storage::{
+    check_cooldown, extend_instance_ttl, extend_jurisdiction_ttl, load_active_jurisdictions,
+    load_jurisdictions, record_change, store_jurisdictions,
+};
+use types::{JURISDICTION_CODE_LEN, SUBDIVISION_CODE_MAX_LEN, TTL_EXTEND_TO, TTL_THRESHOLD};
+use validation::{is_subdivision_of, validate_jurisdiction_code};
 
 // #809: embed crate version and repository URL in the deployed WASM so the
 // release workflow (and anyone inspecting the chain) can tell which release
@@ -135,6 +167,9 @@ pub const MAX_CODES_PER_ADDRESS: u32 = 8;
 pub const MAX_GROUP_CODES: u32 = 64;
 /// Maximum length in bytes of a jurisdiction group name.
 pub const MAX_GROUP_NAME_LEN: u32 = 32;
+/// Maximum number of named jurisdiction groups that can be defined at once.
+/// Bounds the size of the group-name index returned by `list_groups`.
+pub const MAX_GROUPS: u32 = 64;
 
 /// Minimum delay for a WASM upgrade proposal (~1 day at 5 seconds per ledger).
 pub const MIN_UPGRADE_DELAY_LEDGERS: u32 = 17_280;
@@ -164,6 +199,8 @@ enum DataKey {
     LastChange(Address),
     /// Named jurisdiction group (e.g. `EU`) -> member codes. Persistent storage.
     Group(String),
+    /// Index of all defined group names, in creation order. Persistent storage.
+    GroupNames,
     /// Contract-level [`JurisdictionMode`]. Instance storage; absent = allow-list.
     Mode,
 }
@@ -333,7 +370,7 @@ impl JurisdictionFlag {
     /// - [`Error::AlreadyInitialized`] if the contract has already been
     ///   initialized. The existing issuer is left unchanged.
     pub fn initialize(env: Env, issuer: Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        extend_instance_ttl(&env);
         if env.storage().instance().has(&DataKey::Issuer) {
             return Err(Error::AlreadyInitialized);
         }
@@ -344,11 +381,20 @@ impl JurisdictionFlag {
     }
 
     /// Return the configured issuer address.
+    #[must_use]
     pub fn get_issuer(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
             .get(&DataKey::Issuer)
             .ok_or(Error::NotInitialized)
+    }
+
+    /// Return whether the contract is currently paused.
+    pub fn get_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
     }
 
     /// Reassign the issuer role to `new_issuer`. Requires auth from
@@ -366,7 +412,7 @@ impl JurisdictionFlag {
         current_issuer: Address,
         new_issuer: Address,
     ) -> Result<(), Error> {
-        Self::require_issuer(&env, &current_issuer)?;
+        require_issuer(&env, &current_issuer)?;
         env.storage().instance().set(&DataKey::Issuer, &new_issuer);
         // Clear any outstanding proposal so a stale proposed address cannot
         // accept after this rotation.
@@ -385,7 +431,7 @@ impl JurisdictionFlag {
     /// overwrites any pending proposal; `transfer_issuer` (single-step
     /// break-glass rotation) also clears it.
     pub fn propose_issuer(env: Env, issuer: Address, new_issuer: Address) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         env.storage()
             .instance()
             .set(&DataKey::PendingIssuer, &new_issuer);
@@ -401,7 +447,7 @@ impl JurisdictionFlag {
     /// passed to `propose_issuer`; it becomes the issuer and the proposal is
     /// cleared.
     pub fn accept_issuer(env: Env, new_issuer: Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        extend_instance_ttl(&env);
         new_issuer.require_auth();
         let pending: Address = env
             .storage()
@@ -428,7 +474,7 @@ impl JurisdictionFlag {
 
     /// Cancel a pending issuer proposal. Issuer-only.
     pub fn cancel_issuer_proposal(env: Env, issuer: Address) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         env.storage().instance().remove(&DataKey::PendingIssuer);
         IssuerProposalCancelled { issuer }.publish(&env);
         Ok(())
@@ -462,7 +508,7 @@ impl JurisdictionFlag {
         issuer: Address,
         officer: Address,
     ) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         env.storage()
             .instance()
             .set(&DataKey::ComplianceOfficer, &officer);
@@ -490,7 +536,7 @@ impl JurisdictionFlag {
     ///
     /// Auth: gated by [`require_issuer`] — only the issuer may revoke the delegated role.
     pub fn revoke_compliance_officer(env: Env, issuer: Address) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         if let Some(officer) = env
             .storage()
             .instance()
@@ -512,7 +558,7 @@ impl JurisdictionFlag {
     ///
     /// Auth: gated by [`require_issuer`] — pause/unpause is a lifecycle operation reserved for the issuer.
     pub fn pause(env: Env, issuer: Address) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         env.storage().instance().set(&DataKey::Paused, &true);
         Paused {
             issuer: issuer.clone(),
@@ -525,7 +571,7 @@ impl JurisdictionFlag {
     ///
     /// Auth: gated by [`require_issuer`] — pause/unpause is a lifecycle operation reserved for the issuer.
     pub fn unpause(env: Env, issuer: Address) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         env.storage().instance().set(&DataKey::Paused, &false);
         Unpaused {
             issuer: issuer.clone(),
@@ -555,19 +601,19 @@ impl JurisdictionFlag {
         address: Address,
         code: String,
     ) -> Result<(), Error> {
-        Self::require_compliance_authority(&env, &issuer)?;
-        Self::reject_if_paused(&env)?;
-        Self::validate_jurisdiction_code(&code)?;
-        Self::check_cooldown(&env, &address)?;
+        require_compliance_authority(&env, &issuer)?;
+        reject_if_paused(&env)?;
+        validate_jurisdiction_code(&code)?;
+        check_cooldown(&env, &address)?;
 
-        let previous = Self::load_jurisdictions(&env, &address);
+        let previous = load_jurisdictions(&env, &address);
         let mut codes = Vec::new(&env);
         codes.push_back(code.clone());
-        Self::store_jurisdictions(&env, &address, &codes);
+        store_jurisdictions(&env, &address, &codes);
         env.storage()
             .persistent()
             .remove(&DataKey::ValidUntil(address.clone()));
-        Self::record_change(&env, &address);
+        record_change(&env, &address);
 
         JurisdictionSet {
             address,
@@ -596,26 +642,26 @@ impl JurisdictionFlag {
         caller: Address,
         entries: Vec<(Address, String)>,
     ) -> Result<(), Error> {
-        Self::require_compliance_authority(&env, &caller)?;
-        Self::reject_if_paused(&env)?;
+        require_compliance_authority(&env, &caller)?;
+        reject_if_paused(&env)?;
 
         if entries.is_empty() || entries.len() > MAX_BATCH_SIZE {
             return Err(Error::InvalidInput);
         }
         for (address, code) in entries.iter() {
-            Self::validate_jurisdiction_code(&code)?;
-            Self::check_cooldown(&env, &address)?;
+            validate_jurisdiction_code(&code)?;
+            check_cooldown(&env, &address)?;
         }
 
         for (address, code) in entries.iter() {
-            let previous = Self::load_jurisdictions(&env, &address);
+            let previous = load_jurisdictions(&env, &address);
             let mut codes = Vec::new(&env);
             codes.push_back(code.clone());
-            Self::store_jurisdictions(&env, &address, &codes);
+            store_jurisdictions(&env, &address, &codes);
             env.storage()
                 .persistent()
                 .remove(&DataKey::ValidUntil(address.clone()));
-            Self::record_change(&env, &address);
+            record_change(&env, &address);
             JurisdictionSet { address, code, previous }.publish(&env);
         }
         Ok(())
@@ -641,8 +687,8 @@ impl JurisdictionFlag {
         entries: Vec<(Address, String)>,
         valid_until: u32,
     ) -> Result<(), Error> {
-        Self::require_compliance_authority(&env, &caller)?;
-        Self::reject_if_paused(&env)?;
+        require_compliance_authority(&env, &caller)?;
+        reject_if_paused(&env)?;
 
         if entries.is_empty() || entries.len() > MAX_BATCH_SIZE {
             return Err(Error::InvalidInput);
@@ -651,19 +697,19 @@ impl JurisdictionFlag {
             return Err(Error::InvalidInput);
         }
         for (address, code) in entries.iter() {
-            Self::validate_jurisdiction_code(&code)?;
-            Self::check_cooldown(&env, &address)?;
+            validate_jurisdiction_code(&code)?;
+            check_cooldown(&env, &address)?;
         }
 
         for (address, code) in entries.iter() {
-            let previous = Self::load_jurisdictions(&env, &address);
+            let previous = load_jurisdictions(&env, &address);
             let mut codes = Vec::new(&env);
             codes.push_back(code.clone());
-            Self::store_jurisdictions(&env, &address, &codes);
+            store_jurisdictions(&env, &address, &codes);
             let until_key = DataKey::ValidUntil(address.clone());
             env.storage().persistent().set(&until_key, &valid_until);
-            Self::extend_jurisdiction_ttl(&env, &until_key);
-            Self::record_change(&env, &address);
+            extend_jurisdiction_ttl(&env, &until_key);
+            record_change(&env, &address);
             JurisdictionSet { address, code, previous }.publish(&env);
         }
         Ok(())
@@ -677,7 +723,7 @@ impl JurisdictionFlag {
         issuer: Address,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         if enabled {
             env.storage().instance().remove(&DataKey::StrictSubdivisions);
         } else {
@@ -689,6 +735,7 @@ impl JurisdictionFlag {
     }
 
     /// Return whether a permitted country implies its subdivisions.
+    #[must_use]
     pub fn get_subdivision_inheritance(env: Env) -> bool {
         !env.storage()
             .instance()
@@ -704,7 +751,7 @@ impl JurisdictionFlag {
         issuer: Address,
         ledgers: u32,
     ) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
+        require_issuer(&env, &issuer)?;
         if ledgers == 0 {
             env.storage().instance().remove(&DataKey::Cooldown);
         } else {
@@ -714,6 +761,7 @@ impl JurisdictionFlag {
     }
 
     /// Return the configured per-address cooldown in ledgers (`0` = none).
+    #[must_use]
     pub fn get_jurisdiction_cooldown(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -734,22 +782,22 @@ impl JurisdictionFlag {
         code: String,
         valid_until: u32,
     ) -> Result<(), Error> {
-        Self::require_compliance_authority(&env, &issuer)?;
-        Self::reject_if_paused(&env)?;
-        Self::validate_jurisdiction_code(&code)?;
+        require_compliance_authority(&env, &issuer)?;
+        reject_if_paused(&env)?;
+        validate_jurisdiction_code(&code)?;
         if valid_until < env.ledger().sequence() {
             return Err(Error::InvalidInput);
         }
-        Self::check_cooldown(&env, &address)?;
+        check_cooldown(&env, &address)?;
 
-        let previous = Self::load_jurisdictions(&env, &address);
+        let previous = load_jurisdictions(&env, &address);
         let mut codes = Vec::new(&env);
         codes.push_back(code.clone());
-        Self::store_jurisdictions(&env, &address, &codes);
+        store_jurisdictions(&env, &address, &codes);
         let until_key = DataKey::ValidUntil(address.clone());
         env.storage().persistent().set(&until_key, &valid_until);
-        Self::extend_jurisdiction_ttl(&env, &until_key);
-        Self::record_change(&env, &address);
+        extend_jurisdiction_ttl(&env, &until_key);
+        record_change(&env, &address);
 
         JurisdictionSet { address, code, previous }.publish(&env);
         Ok(())
@@ -768,20 +816,20 @@ impl JurisdictionFlag {
         address: Address,
         code: String,
     ) -> Result<(), Error> {
-        Self::require_compliance_authority(&env, &issuer)?;
-        Self::reject_if_paused(&env)?;
-        Self::validate_jurisdiction_code(&code)?;
+        require_compliance_authority(&env, &issuer)?;
+        reject_if_paused(&env)?;
+        validate_jurisdiction_code(&code)?;
 
-        let previous = Self::load_jurisdictions(&env, &address);
+        let previous = load_jurisdictions(&env, &address);
         let mut codes = previous.clone();
         if !codes.iter().any(|existing| existing == code) {
             if codes.len() >= MAX_CODES_PER_ADDRESS {
                 return Err(Error::TooManyCodes);
             }
-            Self::check_cooldown(&env, &address)?;
+            check_cooldown(&env, &address)?;
             codes.push_back(code.clone());
-            Self::store_jurisdictions(&env, &address, &codes);
-            Self::record_change(&env, &address);
+            store_jurisdictions(&env, &address, &codes);
+            record_change(&env, &address);
         }
 
         JurisdictionSet { address, code, previous }.publish(&env);
@@ -795,16 +843,16 @@ impl JurisdictionFlag {
         address: Address,
         code: String,
     ) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
-        Self::reject_if_paused(&env)?;
+        require_issuer(&env, &issuer)?;
+        reject_if_paused(&env)?;
 
         let mut remaining = Vec::new(&env);
-        for existing in Self::load_jurisdictions(&env, &address).iter() {
+        for existing in load_jurisdictions(&env, &address).iter() {
             if existing != code {
                 remaining.push_back(existing);
             }
         }
-        Self::store_jurisdictions(&env, &address, &remaining);
+        store_jurisdictions(&env, &address, &remaining);
         JurisdictionRemoved { address }.publish(&env);
         Ok(())
     }
@@ -813,7 +861,7 @@ impl JurisdictionFlag {
     ///
     /// Returns an empty list once the address's `valid_until` has passed.
     pub fn list_jurisdictions(env: Env, address: Address) -> Vec<String> {
-        Self::load_active_jurisdictions(&env, &address)
+        load_active_jurisdictions(&env, &address)
     }
 
     /// Remove stored jurisdiction codes for each address in `addresses`.
@@ -824,10 +872,10 @@ impl JurisdictionFlag {
         issuer: Address,
         addresses: Vec<Address>,
     ) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
-        Self::reject_if_paused(&env)?;
+        require_issuer(&env, &issuer)?;
+        reject_if_paused(&env)?;
         for address in addresses.iter() {
-            Self::store_jurisdictions(&env, &address, &Vec::new(&env));
+            store_jurisdictions(&env, &address, &Vec::new(&env));
             JurisdictionRemoved { address }.publish(&env);
         }
         Ok(())
@@ -851,8 +899,9 @@ impl JurisdictionFlag {
     ///
     /// Returns `None` if the flag has a `valid_until` that is strictly less
     /// than the current ledger sequence, publishing `JurisdictionExpired`.
+    #[must_use]
     pub fn get_jurisdiction(env: Env, address: Address) -> Option<String> {
-        Self::load_active_jurisdictions(&env, &address).iter().next()
+        load_active_jurisdictions(&env, &address).iter().next()
     }
 
     /// Returns the ledger through which `address`'s jurisdiction flag is valid
@@ -862,6 +911,7 @@ impl JurisdictionFlag {
     /// expire and addresses with no flag at all. The expiry is returned even
     /// after it has passed, so integrators can compare it with the current
     /// ledger to warn users before a flag lapses. Does not publish events.
+    #[must_use]
     pub fn get_jurisdiction_expiry(env: Env, address: Address) -> Option<u32> {
         env.storage().persistent().get(&DataKey::ValidUntil(address))
     }
@@ -881,23 +931,24 @@ impl JurisdictionFlag {
     /// code and none of them match the list.
     ///
     /// Returns `Err(Error::EmptyAllowedCodes)` if the `allowed_codes` list is empty.
+    #[must_use]
     pub fn is_permitted_jurisdiction(
         env: Env,
         address: Address,
         allowed_codes: Vec<String>,
     ) -> Result<bool, Error> {
-        Self::extend_instance_ttl(&env);
+        extend_instance_ttl(&env);
         if allowed_codes.is_empty() {
             return Err(Error::EmptyAllowedCodes);
         }
-        let codes = Self::load_active_jurisdictions(&env, &address);
+        let codes = load_active_jurisdictions(&env, &address);
         let inherit = !env
             .storage()
             .instance()
             .get::<_, bool>(&DataKey::StrictSubdivisions)
             .unwrap_or(false);
         let covers = |allowed: &String, code: &String| {
-            code == allowed || (inherit && Self::is_subdivision_of(code, allowed))
+            code == allowed || (inherit && is_subdivision_of(code, allowed))
         };
         let matched = allowed_codes.iter().any(|entry| {
             if codes.iter().any(|code| covers(&entry, &code)) {
@@ -924,14 +975,18 @@ impl JurisdictionFlag {
     /// Issuer-only. `codes` must be non-empty valid alpha-2 codes, at most
     /// [`MAX_GROUP_CODES`]. Group names may then be passed to
     /// [`is_permitted_jurisdiction`](Self::is_permitted_jurisdiction).
+    ///
+    /// At most [`MAX_GROUPS`] distinct group names may exist at once; defining
+    /// a new name beyond that limit returns [`Error::TooManyCodes`]. Replacing
+    /// an existing group does not consume a new slot.
     pub fn set_group(
         env: Env,
         issuer: Address,
         name: String,
         codes: Vec<String>,
     ) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
-        Self::reject_if_paused(&env)?;
+        require_issuer(&env, &issuer)?;
+        reject_if_paused(&env)?;
         if name.is_empty() || name.len() > MAX_GROUP_NAME_LEN || codes.is_empty() {
             return Err(Error::InvalidGroup);
         }
@@ -939,32 +994,53 @@ impl JurisdictionFlag {
             return Err(Error::TooManyCodes);
         }
         for code in codes.iter() {
-            Self::validate_jurisdiction_code(&code)?;
+            validate_jurisdiction_code(&code)?;
         }
         let key = DataKey::Group(name.clone());
+        let is_new = !env.storage().persistent().has(&key);
+        if is_new {
+            let mut names = Self::load_group_names(&env);
+            if names.len() >= MAX_GROUPS {
+                return Err(Error::TooManyCodes);
+            }
+            names.push_back(name.clone());
+            Self::store_group_names(&env, &names);
+        }
         env.storage().persistent().set(&key, &codes);
         env.storage()
             .persistent()
-            .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         GroupSet { name, codes }.publish(&env);
         Ok(())
     }
 
     /// Return the member codes of group `name`, if defined.
+    #[must_use]
     pub fn get_group(env: Env, name: String) -> Option<Vec<String>> {
         env.storage().persistent().get(&DataKey::Group(name))
     }
 
+    /// Return the names of all defined jurisdiction groups, in the order they
+    /// were first created.
+    ///
+    /// Read-only and callable by anyone (no auth). The result is bounded by
+    /// [`MAX_GROUPS`], so a single call always fits within Soroban read
+    /// limits. Use [`get_group`](Self::get_group) to fetch a group's members.
+    pub fn list_groups(env: Env) -> Vec<String> {
+        Self::load_group_names(&env)
+    }
+
     /// Set the contract-level [`JurisdictionMode`]. Issuer-only.
     pub fn set_mode(env: Env, issuer: Address, mode: JurisdictionMode) -> Result<(), Error> {
-        Self::require_issuer(&env, &issuer)?;
-        Self::reject_if_paused(&env)?;
+        require_issuer(&env, &issuer)?;
+        reject_if_paused(&env)?;
         env.storage().instance().set(&DataKey::Mode, &mode);
         ModeSet { mode }.publish(&env);
         Ok(())
     }
 
     /// Return the current [`JurisdictionMode`] (default `AllowList`).
+    #[must_use]
     pub fn get_mode(env: Env) -> JurisdictionMode {
         env.storage()
             .instance()
@@ -977,6 +1053,7 @@ impl JurisdictionFlag {
     /// Callers must verify this matches the interface version they were built
     /// against before calling [`is_compliant`](Self::is_compliant); a mismatch
     /// means the return type or reason codes may have changed.
+    #[must_use]
     pub fn interface_version(_env: Env) -> u32 {
         COMPLIANCE_CHECK_INTERFACE_VERSION
     }
@@ -1001,6 +1078,7 @@ impl JurisdictionFlag {
     /// "has this address been assigned a jurisdiction at all".
     ///
     /// Not affected by pause state — reads always succeed.
+    #[must_use]
     pub fn is_compliant(env: Env, address: Address) -> CheckResult {
         if Self::get_jurisdiction(env, address).is_some() {
             CheckResult {
@@ -1025,8 +1103,9 @@ impl JurisdictionFlag {
     fn extend_instance_ttl(env: &Env) {
         env.storage()
             .instance()
-            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
+
     fn reject_if_paused(env: &Env) -> Result<(), Error> {
         if env
             .storage()
@@ -1043,6 +1122,13 @@ impl JurisdictionFlag {
     /// Issuer-only. `new_wasm_hash` must identify previously uploaded contract
     /// Wasm, and `delay_ledgers` must be at least
     /// [`MIN_UPGRADE_DELAY_LEDGERS`]. A new proposal replaces any existing one.
+    ///
+    /// Emits `upgprop` with `(issuer, delay_ledgers)`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAuthorized`] if `issuer` is not the stored issuer.
+    /// - [`Error::UpgradeDelayTooShort`] if `delay_ledgers` is below
+    ///   [`MIN_UPGRADE_DELAY_LEDGERS`].
     pub fn propose_upgrade(
         env: Env,
         issuer: Address,
@@ -1067,7 +1153,13 @@ impl JurisdictionFlag {
     }
 
     /// Commit a previously proposed upgrade once its delay has elapsed.
-    /// Issuer-only.
+    /// Issuer-only. Clears the pending proposal and emits `upgcommit` with
+    /// `(issuer,)`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAuthorized`] if `issuer` is not the stored issuer.
+    /// - [`Error::UpgradeNotReady`] if no upgrade is pending or the timelock
+    ///   has not yet elapsed.
     pub fn commit_upgrade(env: Env, issuer: Address) -> Result<(), Error> {
         Self::require_issuer(&env, &issuer)?;
         let state: UpgradeState = env
@@ -1085,12 +1177,19 @@ impl JurisdictionFlag {
         Ok(())
     }
 
-    /// Cancel a pending upgrade proposal. Issuer-only.
+    /// Cancel a pending upgrade proposal. Issuer-only. Clears the pending
+    /// proposal and emits `upgcancel` with `(issuer,)`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAuthorized`] if `issuer` is not the stored issuer.
     pub fn cancel_upgrade(env: Env, issuer: Address) -> Result<(), Error> {
         Self::require_issuer(&env, &issuer)?;
         env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("upgcancel"),), (issuer,));
         Ok(())
     }
+
     /// Strict single-address auth gate — only the address stored as `issuer`
     /// at [`initialize`] time may pass.
     ///
@@ -1113,7 +1212,7 @@ impl JurisdictionFlag {
     /// yet, or [`Error::NotAuthorized`] if `issuer` does not match the stored
     /// issuer address.
     fn require_issuer(env: &Env, issuer: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        Self::extend_instance_ttl(env);
         issuer.require_auth();
         let stored_issuer: Address = env
             .storage()
@@ -1152,7 +1251,7 @@ impl JurisdictionFlag {
     /// or [`Error::NotAuthorized`] if `caller` is neither the issuer nor the
     /// compliance officer.
     fn require_compliance_authority(env: &Env, caller: &Address) -> Result<(), Error> {
-        Self::extend_instance_ttl(&env);
+        Self::extend_instance_ttl(env);
         caller.require_auth();
         let stored_issuer: Address = env
             .storage()
@@ -1256,7 +1355,30 @@ impl JurisdictionFlag {
     fn extend_jurisdiction_ttl(env: &Env, key: &DataKey) {
         env.storage()
             .persistent()
-            .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            .extend_ttl(key, ttl_policy::TTL_THRESHOLD, ttl_policy::TTL_EXTEND_TO);
+    }
+
+    /// Load the index of defined group names, extending its TTL if present.
+    fn load_group_names(env: &Env) -> Vec<String> {
+        let key = DataKey::GroupNames;
+        match env.storage().persistent().get::<_, Vec<String>>(&key) {
+            Some(names) => {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+                names
+            }
+            None => Vec::new(env),
+        }
+    }
+
+    /// Persist the index of defined group names.
+    fn store_group_names(env: &Env, names: &Vec<String>) {
+        let key = DataKey::GroupNames;
+        env.storage().persistent().set(&key, names);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
     }
 
     /// Like `load_jurisdictions`, but returns no codes (and publishes
