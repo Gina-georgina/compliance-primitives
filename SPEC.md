@@ -675,7 +675,31 @@ Reduce a consumer's cross-contract call overhead by batching configured `denylis
 - `contracts/compliance-aggregator/src/test.rs:test_allowlist_check_and_verbose_failure_and_clear`
 - `contracts/compliance-aggregator/src/test.rs:test_circuit_breaker_freeze_short_circuits_check_address`
 
-### 6.4 Threat Model
+### 6.4 `get_config` Return Shape
+
+`get_config()` returns an `AggregatorConfig` struct describing which check sources are currently registered:
+
+```rust
+pub struct AggregatorConfig {
+    pub denylist_gate: Option<Address>,
+    pub jurisdiction_flag: Option<Address>,
+    pub circuit_breaker: Option<Address>,
+    pub allowlist_token: Option<Address>,
+}
+```
+
+Each field is an `Option<Address>`:
+
+- `Some(address)` — that check source is registered and will be consulted by `check_address`/`check_all` (and their verbose variants).
+- `None` — that source is unset/unregistered. It is skipped during evaluation and does not count as a failure (see Invariant 6.3.2). If **all four** fields are `None`, `check_address`/`check_all` return `Error::NoChecksRegistered` (see Invariant 6.3.3).
+
+`get_config()` is a read-only view of the registered addresses; it does not indicate whether the registered contracts are genuine deployments (see Threat 6.4.1) and does not reflect the current frozen state of the circuit breaker (query `is_frozen()` on the breaker directly).
+
+**Tests verifying this shape**:
+- `contracts/compliance-aggregator/src/test.rs:test_get_config_defaults_to_none` — a freshly initialized aggregator returns `None` for every field
+- `contracts/compliance-aggregator/src/test.rs:test_get_config_reflects_registered_sources` — after registering sources, the corresponding fields are `Some(address)` and unregistered fields remain `None`
+
+### 6.5 Threat Model
 
 #### Threat 6.4.1: Compromised Admin Registers a Malicious Check Contract
 **Attacker capability**: Replace a registered check address with an attacker-controlled contract that always returns `true`.
@@ -698,7 +722,7 @@ Reduce a consumer's cross-contract call overhead by batching configured `denylis
 
 **Mitigation**: Consumers should inspect `CheckResult.check` (the `CheckKind`) rather than assuming a fixed result length, or query `get_config()` to confirm which sources are registered.
 
-### 6.5 Test Coverage Summary
+### 6.6 Test Coverage Summary
 
 | Invariant | Test | File |
 |-----------|------|------|
@@ -709,6 +733,7 @@ Reduce a consumer's cross-contract call overhead by batching configured `denylis
 | 6.3.5 | `test_set_admin_rejects_non_admin`, `test_set_denylist_gate_rejects_non_admin`, `test_set_jurisdiction_flag_rejects_non_admin`, `test_set_allowlist_rejects_non_admin` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
 | 6.3.6 | `test_check_all_mixed_results` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
 | 6.3.7 | `test_allowlist_check_and_verbose_failure_and_clear`, `test_circuit_breaker_freeze_short_circuits_check_address` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
+| 6.4 (`get_config` shape) | `test_get_config_defaults_to_none`, `test_get_config_reflects_registered_sources` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
 
 ---
 

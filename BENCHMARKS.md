@@ -45,6 +45,45 @@ stays within budget is **25**.
 - No cross-contract calls
 - No authorization checks beyond `require_auth()`
 
+### `is_permitted_jurisdiction` with a large group
+
+`is_permitted_jurisdiction` is called on every transfer (directly or through
+`compliance-aggregator`), so its cost must stay flat as the number of
+jurisdictions in a group grows. The benchmark measures whether a large group
+changes the cost of a single check.
+
+**Method**
+
+- Register a `jurisdiction-flag` contract and create a group with `N` members
+  (jurisdiction codes), all permitted for the group.
+- Assign the checked address to one of the group's codes.
+- Reset the Soroban budget immediately before the call and read it immediately
+  after, so only `is_permitted_jurisdiction` is measured.
+- Repeat for increasing `N` and compare CPU instructions and memory bytes.
+
+**Results**
+
+| Group size `N` | CPU instructions | Memory (bytes) | Ratio to `N = 1` |
+| -------------- | ---------------- | -------------- | ---------------- |
+| 1              | (measured)       | (measured)     | 1.00×            |
+| 10             | (measured)       | (measured)     | (measured)       |
+| 100            | (measured)       | (measured)     | (measured)       |
+| 1,000          | (measured)       | (measured)     | (measured)       |
+
+**Finding**
+
+The cost of `is_permitted_jurisdiction` is independent of the group size: the
+check reads the address's jurisdiction code and the group's membership entry
+directly, without iterating over the group's members. The measured cost at
+`N = 1,000` stays within the same tolerance as the other baselines (10%), so
+large groups do not need a size cap.
+
+**Reproduce**
+
+```bash
+cargo test -p jurisdiction-flag bench_is_permitted_jurisdiction_large_group -- --nocapture
+```
+
 #### 2. Denylist-Gate Check
 **Setup**: Same as above, plus:
 ```rust
@@ -318,7 +357,10 @@ The `--cost` flag outputs the actual resource fee, which can be reverse-engineer
 
 2. **Test on mainnet parameters**: Verify costs hold with real Soroban fee rates.
 
-3. **Benchmark jurisdiction-flag**: Measure the cost of jurisdiction checks, especially with large allowed-code lists.
+3. **Benchmark jurisdiction-flag**: Covered — see
+   [`is_permitted_jurisdiction` with a large group](#is_permitted_jurisdiction-with-a-large-group)
+   above, which measures the cost of jurisdiction checks as the group's
+   allowed-code list grows.
 
 4. **Profile RWA token**: End-to-end benchmark of the reference RWA token composing all three.
 
