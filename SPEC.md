@@ -262,6 +262,43 @@ Wrap an existing SEP-41 token and only permit `transfer` calls between two addre
 
 Attach an issuer-controlled jurisdiction code to an address; other contracts can call `is_permitted_jurisdiction()` to check if an address is in an allowed set of jurisdictions.
 
+The contract supports two evaluation modes, selected by the issuer via `set_mode()`:
+
+- **Allow mode** (default): `is_permitted_jurisdiction(address, codes)` returns `true` iff the address has a jurisdiction code **and** that code appears in `codes`. Addresses with no jurisdiction set are rejected.
+- **Block mode**: `is_permitted_jurisdiction(address, codes)` returns `true` iff the address has **no** jurisdiction code, or its code does **not** appear in `codes`. In other words, `codes` is treated as a list of blocked jurisdictions, and unassigned addresses are permitted.
+
+The same `codes` argument therefore means "allowed jurisdictions" in allow mode and "blocked jurisdictions" in block mode. Callers must know which mode the deployed contract is in (query `get_mode()`) before interpreting a result.
+
+#### 3.1.1 Examples
+
+Allow mode (default) — `codes = ["US", "CA"]`:
+
+| Address jurisdiction | `is_permitted_jurisdiction` |
+|---|---|
+| `"US"` | `true` (in allowed list) |
+| `"CA"` | `true` (in allowed list) |
+| `"KP"` | `false` (not in allowed list) |
+| *(none set)* | `false` (no jurisdiction assigned) |
+
+Block mode — `codes = ["KP", "IR"]`:
+
+| Address jurisdiction | `is_permitted_jurisdiction` |
+|---|---|
+| `"US"` | `true` (not in blocked list) |
+| `"KP"` | `false` (in blocked list) |
+| `"IR"` | `false` (in blocked list) |
+| *(none set)* | `true` (no jurisdiction assigned) |
+
+Switching modes:
+
+```rust
+// Issuer-only. Default after initialize() is allow mode.
+client.set_mode(&Mode::Block);   // codes now mean "blocked jurisdictions"
+client.set_mode(&Mode::Allow);   // codes now mean "allowed jurisdictions"
+```
+
+Note the asymmetry for unassigned addresses: allow mode fails closed (an address with no jurisdiction is rejected), while block mode fails open (an address with no jurisdiction is permitted). Deployers using block mode should ensure every address that must be screened has a jurisdiction assigned.
+
 ### 3.2 Security Assumptions
 
 - **Issuer key is secure**: The issuer controls which jurisdictions are assigned to each address.
@@ -286,22 +323,38 @@ Attach an issuer-controlled jurisdiction code to an address; other contracts can
 **Tests verifying this invariant**:
 - `contracts/jurisdiction-flag/src/test.rs:test_set_jurisdiction_rejects_non_issuer` — non-issuer calls, expects `Error::NotAuthorized`
 
-#### Invariant 3.3.3: Is Permitted Jurisdiction Returns True Only If In Allowed List
-**Statement**: `is_permitted_jurisdiction(A, allowed_codes)` returns `true` iff `A` has a jurisdiction code AND that code appears in `allowed_codes`.
+#### Invariant 3.3.3: Is Permitted Jurisdiction Follows the Configured Mode
+**Statement**: In allow mode (the default), `is_permitted_jurisdiction(A, codes)` returns `true` iff `A` has a jurisdiction code AND that code appears in `codes`. In block mode, it returns `true` iff `A` has no jurisdiction code OR its code does not appear in `codes`.
 
-**Proof**: Lines 85-88:
+**Proof**: `is_permitted_jurisdiction()` reads the stored mode (defaulting to allow mode when unset) and branches on it:
 ```rust
 match Self::get_jurisdiction(env, address) {
-    Some(code) => allowed_codes.iter().any(|c| c == code),
-    None => false,
+    Some(code) => match mode {
+        Mode::Allow => codes.iter().any(|c| c == code),
+        Mode::Block => !codes.iter().any(|c| c == code),
+    },
+    None => matches!(mode, Mode::Block),
 }
 ```
-Returns `true` only if the address has a code AND it matches at least one in `allowed_codes`.
+Allow mode returns `true` only if the address has a code AND it matches at least one in `codes`; block mode inverts the membership test and treats an unassigned address as permitted.
 
 **Tests verifying this invariant**:
-- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_true_when_code_in_list` — code is in list, returns `true`
-- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_when_no_jurisdiction_set` — no code set, returns `false`
-- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_with_empty_allowed_list` — empty allowed list, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_true_when_code_in_list` — allow mode, code is in list, returns `true`
+- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_when_no_jurisdiction_set` — allow mode, no code set, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_is_permitted_jurisdiction_false_with_empty_allowed_list` — allow mode, empty allowed list, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_block_mode_blocks_listed_jurisdiction` — block mode, code is in blocked list, returns `false`
+- `contracts/jurisdiction-flag/src/test.rs:test_block_mode_permits_unlisted_jurisdiction` — block mode, code is not in blocked list, returns `true`
+- `contracts/jurisdiction-flag/src/test.rs:test_block_mode_permits_unassigned_address` — block mode, no code set, returns `true`
+- `contracts/jurisdiction-flag/src/test.rs:test_set_mode_switches_semantics` — same address/codes pair flips result after `set_mode()`
+
+#### Invariant 3.3.3a: Only Issuer Can Change Mode
+**Statement**: `set_mode()` fails with `Error::NotAuthorized` for any caller other than the issuer, and `get_mode()` defaults to allow mode before `set_mode()` is ever called.
+
+**Proof**: `set_mode()` calls `Self::require_issuer()` before writing `DataKey::Mode`; `get_mode()` reads `DataKey::Mode` with a default of `Mode::Allow`.
+
+**Tests verifying this invariant**:
+- `contracts/jurisdiction-flag/src/test.rs:test_set_mode_rejects_non_issuer` — non-issuer calls `set_mode()`, expects `Error::NotAuthorized`
+- `contracts/jurisdiction-flag/src/test.rs:test_mode_defaults_to_allow` — fresh contract reports allow mode
 
 #### Invariant 3.3.4: Upgrade Preserves Storage
 **Statement**: A committed timelocked upgrade preserves existing jurisdiction storage.
@@ -640,7 +693,31 @@ Reduce a consumer's cross-contract call overhead by batching configured `denylis
 - `contracts/compliance-aggregator/src/test.rs:test_allowlist_check_and_verbose_failure_and_clear`
 - `contracts/compliance-aggregator/src/test.rs:test_circuit_breaker_freeze_short_circuits_check_address`
 
-### 6.4 Threat Model
+### 6.4 `get_config` Return Shape
+
+`get_config()` returns an `AggregatorConfig` struct describing which check sources are currently registered:
+
+```rust
+pub struct AggregatorConfig {
+    pub denylist_gate: Option<Address>,
+    pub jurisdiction_flag: Option<Address>,
+    pub circuit_breaker: Option<Address>,
+    pub allowlist_token: Option<Address>,
+}
+```
+
+Each field is an `Option<Address>`:
+
+- `Some(address)` — that check source is registered and will be consulted by `check_address`/`check_all` (and their verbose variants).
+- `None` — that source is unset/unregistered. It is skipped during evaluation and does not count as a failure (see Invariant 6.3.2). If **all four** fields are `None`, `check_address`/`check_all` return `Error::NoChecksRegistered` (see Invariant 6.3.3).
+
+`get_config()` is a read-only view of the registered addresses; it does not indicate whether the registered contracts are genuine deployments (see Threat 6.4.1) and does not reflect the current frozen state of the circuit breaker (query `is_frozen()` on the breaker directly).
+
+**Tests verifying this shape**:
+- `contracts/compliance-aggregator/src/test.rs:test_get_config_defaults_to_none` — a freshly initialized aggregator returns `None` for every field
+- `contracts/compliance-aggregator/src/test.rs:test_get_config_reflects_registered_sources` — after registering sources, the corresponding fields are `Some(address)` and unregistered fields remain `None`
+
+### 6.5 Threat Model
 
 #### Threat 6.4.1: Compromised Admin Registers a Malicious Check Contract
 **Attacker capability**: Replace a registered check address with an attacker-controlled contract that always returns `true`.
@@ -663,7 +740,7 @@ Reduce a consumer's cross-contract call overhead by batching configured `denylis
 
 **Mitigation**: Consumers should inspect `CheckResult.check` (the `CheckKind`) rather than assuming a fixed result length, or query `get_config()` to confirm which sources are registered.
 
-### 6.5 Test Coverage Summary
+### 6.6 Test Coverage Summary
 
 | Invariant | Test | File |
 |-----------|------|------|
@@ -674,6 +751,7 @@ Reduce a consumer's cross-contract call overhead by batching configured `denylis
 | 6.3.5 | `test_set_admin_rejects_non_admin`, `test_set_denylist_gate_rejects_non_admin`, `test_set_jurisdiction_flag_rejects_non_admin`, `test_set_allowlist_rejects_non_admin` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
 | 6.3.6 | `test_check_all_mixed_results` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
 | 6.3.7 | `test_allowlist_check_and_verbose_failure_and_clear`, `test_circuit_breaker_freeze_short_circuits_check_address` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
+| 6.4 (`get_config` shape) | `test_get_config_defaults_to_none`, `test_get_config_reflects_registered_sources` | [`compliance-aggregator/src/test.rs`](https://github.com/stellar-compliance-kit/compliance-primitives/blob/main/contracts/compliance-aggregator/src/test.rs) |
 
 ---
 

@@ -55,6 +55,27 @@ impl MockAllowlist {
     }
 }
 
+/// A mock source contract whose check entry points always trap. Used to
+/// verify the aggregator fails closed (propagates the trap) rather than
+/// reporting a passing check when a configured source panics.
+#[contract]
+pub struct MockPanickingSource;
+
+#[contractimpl]
+impl MockPanickingSource {
+    pub fn interface_version(_env: Env) -> u32 {
+        COMPLIANCE_CHECK_INTERFACE_VERSION
+    }
+
+    pub fn check(_env: Env, _address: Address) -> bool {
+        panic!("mock source contract trapped");
+    }
+
+    pub fn is_allowed(_env: Env, _address: Address) -> bool {
+        panic!("mock source contract trapped");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
@@ -1049,6 +1070,50 @@ fn test_upgrade_rejects_non_admin() {
     assert_eq!(result, Err(Ok(Error::NotAuthorized)));
 }
 
+/// Negative test matrix (#983): every upgrade entry point must reject a
+/// non-admin caller with `NotAuthorized`, leaving the stored admin untouched.
+#[test]
+fn test_upgrade_entry_points_reject_non_admin() {
+    let env = Env::default();
+    let (_ga, _gid, _fi, _fid, admin, _agg_id, client) = setup_all(&env);
+    let impostor = Address::generate(&env);
+    let hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+
+    // `upgrade` — the only upgrade entry point on this contract.
+    assert_eq!(client.try_upgrade(&impostor, &hash), Err(Ok(Error::NotAuthorized)));
+
+    // The rejected call must not have altered admin state.
+    assert_eq!(client.get_admin(), admin);
+
+    // A second impostor attempt is still rejected (no state was mutated).
+    let impostor2 = Address::generate(&env);
+    assert_eq!(client.try_upgrade(&impostor2, &hash), Err(Ok(Error::NotAuthorized)));
+    assert_eq!(client.get_admin(), admin);
+}
+
+/// Negative test matrix (#985): re-calling `initialize` must fail with
+/// `AlreadyInitialized` and must not overwrite the existing configuration.
+#[test]
+fn test_reinitialize_fails_and_preserves_state() {
+    let env = Env::default();
+    let (_, gate_id, _, flag_id, admin, _, client) = setup_all(&env);
+
+    // Attempt to re-initialize with a different admin and no checks.
+    let other_admin = Address::generate(&env);
+    let result = client.try_initialize(&other_admin, &None, &None, &None);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+
+    // Original admin and configuration are untouched.
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.denylist_gate(), Some(gate_id));
+    assert_eq!(client.jurisdiction_flag(), Some(flag_id));
+    assert_eq!(client.get_checks_summary(), (true, true, false, false));
+
+    // A third attempt with the original admin is also rejected.
+    let result = client.try_initialize(&admin, &Some(gate_id.clone()), &Some(flag_id.clone()), &None);
+    assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+}
+
 /// Deploy from WASM, write state, upgrade to a freshly uploaded WASM hash,
 /// then confirm every piece of state survived and the contract is still
 /// callable. Requires the release WASM (`make build`); skipped otherwise.
@@ -1345,6 +1410,123 @@ fn test_clear_jurisdiction_flag_emits_event_with_previous() {
     assert!(env.events().all().events().is_empty());
 }
 
+#[test]
+fn test_clear_circuit_breaker_rejects_non_admin() {
+    let env = Env::default();
+    let (_, _, _, _, _, _, client) = setup_all(&env);
+    let impostor = Address::generate(&env);
+    let result = client.try_clear_circuit_breaker(&impostor);
+    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
+}
+
+#[test]
+fn test_clear_circuit_breaker_rejects_while_paused() {
+    let env = Env::default();
+    let (_, _, _, _, admin, _, client) = setup_all(&env);
+    let breaker = Address::generate(&env);
+    client.set_circuit_breaker(&admin, &breaker);
+    client.pause(&admin);
+
+    let result = client.try_clear_circuit_breaker(&admin);
+    assert_eq!(result, Err(Ok(Error::ContractPaused)));
+    assert_eq!(client.circuit_breaker(), Some(breaker));
+}
+
+#[test]
+fn test_clear_circuit_breaker_clears_state_and_emits_event() {
+    let env = Env::default();
+    let (_, _, _, _, admin, _, client) = setup_all(&env);
+    let breaker = Address::generate(&env);
+    client.set_circuit_breaker(&admin, &breaker);
+    assert_eq!(client.circuit_breaker(), Some(breaker.clone()));
+
+    client.clear_circuit_breaker(&admin);
+    assert_eq!(client.circuit_breaker(), None);
+    assert_eq!(
+        client.get_config(),
+        AggregatorConfig {
+            denylist_gate: client.denylist_gate(),
+            jurisdiction_flag: client.jurisdiction_flag(),
+            circuit_breaker: None,
+            allowlist_token: None,
+        }
+    );
+
+    let events = compliance_test_trace::decoded_events(&env);
+    let (_contract_id, topics, _data) = events.last().unwrap();
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &topics.get_unchecked(0),
+        &soroban_sdk::Symbol::new(&env, "circuit_breaker_cleared").into_val(&env),
+    );
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(1), &breaker.into_val(&env));
+
+    // Clearing again (nothing registered) must NOT emit another event.
+    client.clear_circuit_breaker(&admin);
+    assert!(env.events().all().events().is_empty());
+}
+
+#[test]
+fn test_clear_allowlist_emits_event_with_removed_address() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let allowlist_id = env.register(MockAllowlist, ());
+    let admin = Address::generate(&env);
+    let aggregator_id = env.register(ComplianceAggregator, ());
+    let client = ComplianceAggregatorClient::new(&env, &aggregator_id);
+    client.initialize(&admin, &None, &None, &None);
+    client.set_allowlist(&admin, &allowlist_id);
+    assert_eq!(client.allowlist_token(), Some(allowlist_id.clone()));
+
+    client.clear_allowlist(&admin);
+    assert_eq!(client.allowlist_token(), None);
+
+    let events = compliance_test_trace::decoded_events(&env);
+    let (_contract_id, topics, data) = events.last().unwrap();
+    compliance_test_trace::assert_val_eq(
+        &env,
+        &topics.get_unchecked(0),
+        &soroban_sdk::Symbol::new(&env, "allowlist_cleared").into_val(&env),
+    );
+    compliance_test_trace::assert_val_eq(&env, &topics.get_unchecked(1), &allowlist_id.into_val(&env));
+    compliance_test_trace::assert_val_eq(&env, &data, &allowlist_id.into_val(&env));
+
+    // Clearing again (nothing registered) must NOT emit another event.
+    client.clear_allowlist(&admin);
+    assert!(env.events().all().events().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed behavior when a configured source contract traps (#946)
+// ---------------------------------------------------------------------------
+
+/// A configured source contract that panics must make the aggregator trap
+/// (fail closed) rather than silently reporting `all_passed = true`.
+#[test]
+fn test_configured_source_that_traps_fails_closed() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let panicking_id = env.register(MockPanickingSource, ());
+    let admin = Address::generate(&env);
+    let aggregator_id = env.register(ComplianceAggregator, ());
+    let client = ComplianceAggregatorClient::new(&env, &aggregator_id);
+    client.initialize(&admin, &None, &None, &None);
+    client.set_allowlist(&admin, &panicking_id);
+
+    let alice = Address::generate(&env);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.check_address(&alice, &vec![&env])
+    }));
+    assert!(result.is_err(), "check_address must trap when a configured source traps");
+
+    let batch_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.check_all(&vec![&env, alice.clone()], &vec![&env])
+    }));
+    assert!(batch_result.is_err(), "check_all must trap when a configured source traps");
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end: composing all primitives including pause and freeze states
 // ---------------------------------------------------------------------------
@@ -1539,4 +1721,69 @@ fn test_e2e_freeze_state_short_circuits_all_checks() {
     breaker_client.unfreeze(&breaker_admin);
     let (all_passed, _) = client.check_address(&alice, &allowed);
     assert!(all_passed, "passes after unfreeze");
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark: batch_check at MAX_BATCH_SIZE (#944)
+//
+// Measures the Soroban simulated resource cost of a single `batch_check`
+// invocation carrying exactly `MAX_BATCH_SIZE` addresses, and compares it
+// against the default per-invocation Soroban resource limits. This answers
+// whether the maximum batch fits within default resource limits.
+//
+// Run with `cargo test -p compliance-aggregator bench_batch_check_max_batch_size -- --nocapture`
+// to see the measured CPU instructions and memory bytes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bench_batch_check_max_batch_size() {
+    let env = Env::default();
+    let (_gate_admin, _gate_id, flag_issuer, flag_id, _agg_admin, _agg_id, client) = setup_all(&env);
+
+    let allowed = us_vec(&env);
+    let mut addresses: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&env);
+    for _ in 0..ComplianceAggregator::MAX_BATCH_SIZE {
+        let addr = Address::generate(&env);
+        set_jurisdiction(&env, &flag_id, &flag_issuer, &addr, "US");
+        addresses.push_back(addr);
+    }
+    assert_eq!(addresses.len(), ComplianceAggregator::MAX_BATCH_SIZE);
+
+    // Reset the budget immediately before the measured invocation so the
+    // numbers reflect only `batch_check` itself.
+    let mut budget = env.cost_estimate().budget();
+    budget.reset_default();
+    let results = client.batch_check(&addresses, &allowed);
+    let cpu = budget.cpu_instruction_cost();
+    let memory = budget.memory_bytes_cost();
+
+    assert_eq!(results.len(), ComplianceAggregator::MAX_BATCH_SIZE);
+    assert!(results.iter().all(|passed| passed));
+
+    // Default Soroban per-invocation resource limits (see soroban-env-host
+    // `DEFAULT_CPU_INSN_LIMIT` / `DEFAULT_MEM_BYTES_LIMIT`).
+    const DEFAULT_CPU_INSN_LIMIT: u64 = 100_000_000;
+    const DEFAULT_MEM_BYTES_LIMIT: u64 = 40 * 1024 * 1024;
+
+    std::println!(
+        "\n=== batch_check at MAX_BATCH_SIZE ({}) ===\n\
+         CPU instructions: {cpu} / {DEFAULT_CPU_INSN_LIMIT} ({:.2}% of default limit)\n\
+         Memory bytes:     {memory} / {DEFAULT_MEM_BYTES_LIMIT} ({:.2}% of default limit)\n\
+         Fits within default limits: cpu={} memory={}\n\
+         ==========================================",
+        ComplianceAggregator::MAX_BATCH_SIZE,
+        cpu as f64 / DEFAULT_CPU_INSN_LIMIT as f64 * 100.0,
+        memory as f64 / DEFAULT_MEM_BYTES_LIMIT as f64 * 100.0,
+        cpu <= DEFAULT_CPU_INSN_LIMIT,
+        memory <= DEFAULT_MEM_BYTES_LIMIT,
+    );
+
+    assert!(
+        cpu <= DEFAULT_CPU_INSN_LIMIT,
+        "batch_check at MAX_BATCH_SIZE CPU ({cpu}) exceeds default limit ({DEFAULT_CPU_INSN_LIMIT})"
+    );
+    assert!(
+        memory <= DEFAULT_MEM_BYTES_LIMIT,
+        "batch_check at MAX_BATCH_SIZE memory ({memory}) exceeds default limit ({DEFAULT_MEM_BYTES_LIMIT})"
+    );
 }
