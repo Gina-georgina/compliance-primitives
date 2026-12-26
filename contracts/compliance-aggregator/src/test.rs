@@ -55,6 +55,27 @@ impl MockAllowlist {
     }
 }
 
+/// A mock source contract whose check entry points always trap. Used to
+/// verify the aggregator fails closed (propagates the trap) rather than
+/// reporting a passing check when a configured source panics.
+#[contract]
+pub struct MockPanickingSource;
+
+#[contractimpl]
+impl MockPanickingSource {
+    pub fn interface_version(_env: Env) -> u32 {
+        COMPLIANCE_CHECK_INTERFACE_VERSION
+    }
+
+    pub fn check(_env: Env, _address: Address) -> bool {
+        panic!("mock source contract trapped");
+    }
+
+    pub fn is_allowed(_env: Env, _address: Address) -> bool {
+        panic!("mock source contract trapped");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
