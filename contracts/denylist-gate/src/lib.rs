@@ -138,6 +138,9 @@ enum DataKey {
     DenylistCount,
     /// Sanctions list an entry came from (e.g. `OFAC`). Persistent storage.
     DeniedSource(Address),
+    /// Ordered list of addresses tagged with a given source, used by
+    /// `list_by_source` for deterministic pagination. Persistent storage.
+    SourceIndex(Symbol),
     PendingUpgrade,
     /// Approvals collected so far for one pending signer-set change.
     /// Persistent storage (not instance), so abandoned proposals do not bloat
@@ -302,6 +305,17 @@ pub struct DenylistEntry {
     pub address: Address,
     /// Sanctions list the entry came from, if tagged.
     pub source: Option<Symbol>,
+}
+
+/// One page of results from [`DenylistGate::list_by_source`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourcePage {
+    /// Matching entries for this page, in deterministic order.
+    pub entries: Vec<DenylistEntry>,
+    /// Cursor to pass to the next `list_by_source` call, or `None` when this
+    /// is the last page.
+    pub next_cursor: Option<u32>,
 }
 
 #[contractevent]
@@ -813,7 +827,8 @@ impl DenylistGate {
     /// from (e.g. `OFAC`, `UN`, `EU`). Admin or compliance-officer.
     ///
     /// Emits [`DenyAdd`] and [`DenyAddSourced`]; the tag is returned by
-    /// [`get_entry`](Self::get_entry) and cleared on removal.
+    /// [`get_entry`](Self::get_entry) and [`list_by_source`](Self::list_by_source),
+    /// and cleared on removal.
     pub fn add_to_denylist_with_source(
         env: Env,
         admin: Address,
@@ -833,6 +848,74 @@ impl DenylistGate {
             .persistent()
             .get(&DataKey::DeniedSource(address.clone()));
         Some(DenylistEntry { address, source })
+    }
+
+    /// Return a bounded, paginated view of currently-denylisted entries whose
+    /// recorded source tag equals `source`.
+    ///
+    /// Entries are those added with
+    /// [`add_to_denylist_with_source`](Self::add_to_denylist_with_source) and
+    /// not since removed. Expired entries (see
+    /// [`add_to_denylist_until`](Self::add_to_denylist_until)) are skipped, as
+    /// are legacy entries that carry no source tag.
+    ///
+    /// # Inputs
+    ///
+    /// - `source`: the sanctions-list tag to filter on (e.g. `OFAC`).
+    /// - `cursor`: zero-based index into the matching set; pass `0` for the
+    ///   first page and the previous page's `next_cursor` thereafter.
+    /// - `limit`: maximum number of entries to return. Clamped to
+    ///   [`MAX_BATCH_SIZE`]; a `limit` of `0` is treated as `1`.
+    ///
+    /// # Returns
+    ///
+    /// A [`SourcePage`] with the matching entries in a deterministic order
+    /// (the order in which they were tagged) and `next_cursor`, which is
+    /// `Some(n)` when more entries remain and `None` on the last page.
+    ///
+    /// # Reverts
+    ///
+    /// Never reverts for any input; it is a pure read. **Not** affected by
+    /// pause state — reads always succeed.
+    pub fn list_by_source(env: Env, source: Symbol, cursor: u32, limit: u32) -> SourcePage {
+        Self::extend_instance_ttl(&env);
+        let limit = limit.clamp(1, MAX_BATCH_SIZE);
+        let mut entries = Vec::new(&env);
+        let mut next_cursor: Option<u32> = None;
+
+        let mut index = 0u32;
+        let mut matched = 0u32;
+        for address in Self::source_index(&env, &source).iter() {
+            if !Self::is_denied(&env, &address) {
+                continue;
+            }
+            let tagged: Option<Symbol> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::DeniedSource(address.clone()));
+            if tagged.as_ref() != Some(&source) {
+                continue;
+            }
+            if index < cursor {
+                index += 1;
+                continue;
+            }
+            if matched == limit {
+                next_cursor = Some(index);
+                break;
+            }
+            entries.push_back(DenylistEntry {
+                address,
+                source: Some(source.clone()),
+            });
+            matched += 1;
+            index += 1;
+        }
+
+        SourcePage {
+            entries,
+            next_cursor,
+        }
     }
 
     /// Add `address` to the denylist for a limited time. Admin or compliance-officer.
@@ -950,16 +1033,26 @@ impl DenylistGate {
         Self::record_entry(env, admin, address, expires_at_ledger);
 
         let source_key = DataKey::DeniedSource(address.clone());
+        let previous_source: Option<Symbol> = env.storage().persistent().get(&source_key);
         match &source {
             Some(src) => {
                 env.storage().persistent().set(&source_key, src);
-                env.storage().persistent().extend_ttl(
-                    &source_key,
-                    compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD,
-                    compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO,
-                );
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&source_key, THRESHOLD, MAX_TTL);
+                if previous_source.as_ref() != Some(src) {
+                    if let Some(previous) = previous_source {
+                        Self::unindex_source(env, &previous, address);
+                    }
+                    Self::index_source(env, src, address);
+                }
             }
-            None => env.storage().persistent().remove(&source_key),
+            None => {
+                env.storage().persistent().remove(&source_key);
+                if let Some(previous) = previous_source {
+                    Self::unindex_source(env, &previous, address);
+                }
+            }
         }
 
         DenyAdd {
@@ -1064,7 +1157,30 @@ impl DenylistGate {
     /// the denylist. This is the function other contracts should call via
     /// cross-contract invocation before proceeding with a transfer.
     ///
-    /// **Not** affected by pause state — reads always succeed.
+    /// # Inputs
+    ///
+    /// - `address`: the single address to screen.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the address is **not** denylisted (or its entry has
+    /// expired), `false` when it is denylisted. The polarity is inverted
+    /// relative to [`is_denylisted`](Self::is_denylisted): `check` is the
+    /// "is it safe to proceed?" predicate.
+    ///
+    /// # Reverts
+    ///
+    /// Never reverts for any input; it is a pure read. **Not** affected by
+    /// pause state — reads always succeed.
+    ///
+    /// # Intended caller
+    ///
+    /// Token contracts wiring a guard into `transfer`, i.e. the
+    /// `if !gate.check(&recipient) { panic!(...) }` pattern. Use
+    /// [`is_compliant`](Self::is_compliant) instead when you want a
+    /// structured verdict with a reason code, and
+    /// [`is_denylisted`](Self::is_denylisted) when you want the raw
+    /// denylist membership flag.
     ///
     /// # Example
     ///
@@ -1120,14 +1236,31 @@ impl DenylistGate {
     /// (`is_compliant(address) -> CheckResult`) so external contracts can call
     /// any of the three compliance primitives through the same pattern.
     ///
-    /// `allowed` is `true` (with `code == REASON_ALLOWED`) when the address is
-    /// not on the denylist, and `false` (with `code == REASON_DENYLISTED`)
-    /// when it is.
+    /// # Inputs
     ///
-    /// Callers should check [`interface_version`] against the version they
-    /// were built against before calling this method.
+    /// - `address`: the single address to screen.
     ///
-    /// **Not** affected by pause state — reads always succeed.
+    /// # Returns
+    ///
+    /// A [`CheckResult`] with two fields:
+    ///
+    /// - `allowed`: `true` when the address is not denylisted, `false` when
+    ///   it is (same verdict as [`check`](Self::check)).
+    /// - `code`: [`REASON_ALLOWED`] (0) when `allowed` is `true`, or
+    ///   [`REASON_DENYLISTED`] (2) when `allowed` is `false`.
+    ///
+    /// # Reverts
+    ///
+    /// Never reverts for any input; it is a pure read. **Not** affected by
+    /// pause state — reads always succeed.
+    ///
+    /// # Intended caller
+    ///
+    /// Integrators that consume the shared `ComplianceCheck` interface and
+    /// want a self-describing verdict (pass/fail plus a machine-readable
+    /// reason code) rather than a bare boolean. Callers should check
+    /// [`interface_version`](Self::interface_version) against the version
+    /// they were built against before calling this method.
     pub fn is_compliant(env: Env, address: Address) -> CheckResult {
         if Self::check(env, address) {
             CheckResult {
@@ -1150,6 +1283,29 @@ impl DenylistGate {
     }
 
     /// Return whether `address` is currently stored on the denylist.
+    ///
+    /// # Inputs
+    ///
+    /// - `address`: the single address to screen.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the address **is** denylisted, `false` when it is clear
+    /// (or its entry has expired). This is the exact negation of
+    /// [`check`](Self::check): `is_denylisted(a) == !check(a)`.
+    ///
+    /// # Reverts
+    ///
+    /// Never reverts for any input; it is a pure read. **Not** affected by
+    /// pause state — reads always succeed.
+    ///
+    /// # Intended caller
+    ///
+    /// Dashboards, indexers, and off-chain tooling that want the raw
+    /// membership flag for reporting. On-chain guards should prefer
+    /// [`check`](Self::check) (or [`is_compliant`](Self::is_compliant) for a
+    /// reason code). For many addresses in one call, use
+    /// [`is_denylisted_batch`](Self::is_denylisted_batch).
     pub fn is_denylisted(env: Env, address: Address) -> bool {
         !Self::check(env, address)
     }
@@ -1393,9 +1549,11 @@ impl DenylistGate {
                 // Approved by the signer set: record the entry with the
                 // contract itself as the approver.
                 Self::record_entry(env, &env.current_contract_address(), &address, None);
-                env.storage()
-                    .persistent()
-                    .remove(&DataKey::DeniedSource(address.clone()));
+                let source_key = DataKey::DeniedSource(address.clone());
+                if let Some(source) = env.storage().persistent().get::<DataKey, Symbol>(&source_key) {
+                    Self::unindex_source(env, &source, &address);
+                }
+                env.storage().persistent().remove(&source_key);
                 DenyAdd {
                     address: address.clone(),
                     by: env.current_contract_address(),
@@ -1589,9 +1747,58 @@ impl DenylistGate {
         env.storage()
             .persistent()
             .remove(&DataKey::Denied(address.clone()));
+        let source_key = DataKey::DeniedSource(address.clone());
+        if let Some(source) = env.storage().persistent().get::<DataKey, Symbol>(&source_key) {
+            Self::unindex_source(env, &source, address);
+        }
+        env.storage().persistent().remove(&source_key);
+    }
+
+    /// Append `address` to the ordered index for `source` if not present.
+    fn index_source(env: &Env, source: &Symbol, address: &Address) {
+        const MAX_TTL: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_EXTEND_TO;
+        const THRESHOLD: u32 = compliance_ttl::DENYLIST_ENTRY_TTL_THRESHOLD;
+
+        let key = DataKey::SourceIndex(source.clone());
+        let mut index: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        if !index.iter().any(|a| a == *address) {
+            index.push_back(address.clone());
+            env.storage().persistent().set(&key, &index);
+        }
         env.storage()
             .persistent()
-            .remove(&DataKey::DeniedSource(address.clone()));
+            .extend_ttl(&key, THRESHOLD, MAX_TTL);
+    }
+
+    /// Remove `address` from the ordered index for `source`, if present.
+    fn unindex_source(env: &Env, source: &Symbol, address: &Address) {
+        let key = DataKey::SourceIndex(source.clone());
+        let Some(index) = env.storage().persistent().get::<DataKey, Vec<Address>>(&key) else {
+            return;
+        };
+        let mut remaining = Vec::new(env);
+        for entry in index.iter() {
+            if entry != *address {
+                remaining.push_back(entry);
+            }
+        }
+        if remaining.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &remaining);
+        }
+    }
+
+    /// Ordered addresses tagged with `source`, or empty if none.
+    fn source_index(env: &Env, source: &Symbol) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SourceIndex(source.clone()))
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     fn reject_if_paused(env: &Env) -> Result<(), Error> {

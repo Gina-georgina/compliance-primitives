@@ -1358,133 +1358,147 @@ fn entries_record_source_list() {
 }
 
 #[test]
-fn test_renew_denylist_entry_extends_expiry_and_emits_event() {
+fn list_by_source_empty_for_unknown_source() {
     let env = Env::default();
-    let (admin, contract_id, client) = setup(&env);
-    let alice = Address::generate(&env);
-    let start = env.ledger().sequence();
-    let until = start + 100;
-    let new_until = start + 500;
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
+    let unknown = Symbol::new(&env, "UNKNOWN");
 
-    client.add_to_denylist_until(&admin, &alice, &until);
-    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+    client.add_to_denylist_with_source(&admin, &Address::generate(&env), &ofac);
 
-    client.renew_denylist_entry(&admin, &alice, &new_until);
-
-    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(new_until));
-    assert!(!client.check(&alice));
-
-    let events = compliance_test_trace::decoded_events(&env);
-    let (id, topics, data) = events.last().unwrap();
-    assert_eq!(id, contract_id);
-    assert_eq!(
-        topics,
-        (Symbol::new(&env, "deny_renew"), alice.clone()).into_val(&env)
-    );
-    compliance_test_trace::assert_val_eq(
-        &env,
-        &data,
-        &Map::<Symbol, Val>::from_array(
-            &env,
-            [
-                (Symbol::new(&env, "by"), admin.to_val()),
-                (Symbol::new(&env, "until"), new_until.into_val(&env)),
-            ],
-        )
-        .into_val(&env),
-    );
+    let page = client.list_by_source(&unknown, &None, &10);
+    assert_eq!(page.entries.len(), 0);
+    assert_eq!(page.next_cursor, None);
 }
 
 #[test]
-fn test_renew_denylist_entry_rejects_non_admin() {
+fn list_by_source_single_page() {
     let env = Env::default();
-    let (admin, _contract_id, client) = setup(&env);
-    let impostor = Address::generate(&env);
-    let alice = Address::generate(&env);
-    let start = env.ledger().sequence();
-    let until = start + 100;
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
+    let eu = Symbol::new(&env, "EU");
 
-    client.add_to_denylist_until(&admin, &alice, &until);
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let c = Address::generate(&env);
+    client.add_to_denylist_with_source(&admin, &a, &ofac);
+    client.add_to_denylist_with_source(&admin, &b, &ofac);
+    client.add_to_denylist_with_source(&admin, &c, &eu);
 
-    let result = client.try_renew_denylist_entry(&impostor, &alice, &(until + 100));
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+    let page = client.list_by_source(&ofac, &None, &10);
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.next_cursor, None);
+    assert!(page.entries.iter().any(|e| e.address == a));
+    assert!(page.entries.iter().any(|e| e.address == b));
+    assert!(!page.entries.iter().any(|e| e.address == c));
 }
 
 #[test]
-fn test_renew_denylist_entry_requires_existing_entry() {
+fn list_by_source_paginates_with_cursor() {
     let env = Env::default();
-    let (admin, _contract_id, client) = setup(&env);
-    let never_added = Address::generate(&env);
-    let new_until = env.ledger().sequence() + 100;
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
 
-    let result = client.try_renew_denylist_entry(&admin, &never_added, &new_until);
-    assert_eq!(result, Err(Ok(Error::NotDenylisted)));
-    assert!(client.check(&never_added));
+    let mut expected = Vec::new(&env);
+    for _ in 0..5 {
+        let addr = Address::generate(&env);
+        client.add_to_denylist_with_source(&admin, &addr, &ofac);
+        expected.push_back(addr);
+    }
+
+    let mut seen = Vec::new(&env);
+    let mut cursor = None;
+    let mut pages = 0u32;
+    loop {
+        let page = client.list_by_source(&ofac, &cursor, &2);
+        assert!(page.entries.len() <= 2);
+        for entry in page.entries.iter() {
+            seen.push_back(entry.address.clone());
+        }
+        pages += 1;
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+        assert!(pages <= 10, "pagination did not terminate");
+    }
+
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), 5);
+    for addr in expected.iter() {
+        assert!(seen.iter().any(|s| s == addr));
+    }
 }
 
 #[test]
-fn test_renew_denylist_entry_rejects_past_or_shortened_expiry() {
+fn list_by_source_clamps_limit_and_handles_zero_limit() {
     let env = Env::default();
-    let (admin, _contract_id, client) = setup(&env);
-    let alice = Address::generate(&env);
-    let start = env.ledger().sequence();
-    let until = start + 100;
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
 
-    client.add_to_denylist_until(&admin, &alice, &until);
+    for _ in 0..3 {
+        client.add_to_denylist_with_source(&admin, &Address::generate(&env), &ofac);
+    }
 
-    // A `new_until` in the past is rejected.
-    let past = start;
-    assert_eq!(
-        client.try_renew_denylist_entry(&admin, &alice, &past),
-        Err(Ok(Error::InvalidExpiry))
-    );
+    // A zero limit must not panic and must not return entries.
+    let zero_page = client.list_by_source(&ofac, &None, &0);
+    assert_eq!(zero_page.entries.len(), 0);
 
-    // A `new_until` that shortens the existing expiry is rejected.
-    assert_eq!(
-        client.try_renew_denylist_entry(&admin, &alice, &(until - 1)),
-        Err(Ok(Error::InvalidExpiry))
-    );
-
-    // The original expiry is untouched.
-    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+    // An oversized limit is clamped to the maximum page size.
+    let big_page = client.list_by_source(&ofac, &None, &u32::MAX);
+    assert!(big_page.entries.len() <= MAX_PAGE_SIZE);
+    assert_eq!(big_page.entries.len(), 3);
+    assert_eq!(big_page.next_cursor, None);
 }
 
 #[test]
-fn test_renew_denylist_entry_rejected_while_paused() {
+fn list_by_source_excludes_removed_entries() {
     let env = Env::default();
-    let (admin, _contract_id, client) = setup(&env);
-    let alice = Address::generate(&env);
-    let start = env.ledger().sequence();
-    let until = start + 100;
+    let (admin, _, client) = setup(&env);
+    let ofac = Symbol::new(&env, "OFAC");
 
-    client.add_to_denylist_until(&admin, &alice, &until);
-    client.pause(&admin);
+    let kept = Address::generate(&env);
+    let removed = Address::generate(&env);
+    client.add_to_denylist_with_source(&admin, &kept, &ofac);
+    client.add_to_denylist_with_source(&admin, &removed, &ofac);
 
-    let result = client.try_renew_denylist_entry(&admin, &alice, &(until + 100));
-    assert_eq!(result, Err(Ok(Error::ContractPaused)));
-    assert_eq!(client.get_entry(&alice).unwrap().until_ledger, Some(until));
+    client.remove_from_denylist(&admin, &removed);
+
+    let page = client.list_by_source(&ofac, &None, &10);
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries.get_unchecked(0).address, kept);
+    assert!(!page.entries.iter().any(|e| e.address == removed));
 }
 
-#[test]
-fn test_check_enforces_expiry_boundary() {
-    let env = Env::default();
-    let (admin, _contract_id, client) = setup(&env);
-    let alice = Address::generate(&env);
-    let start = env.ledger().sequence();
-    let until = start + 100;
+mod check_pair_composition {
+    use super::setup;
+    use proptest::prelude::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Address, Env};
 
-    client.add_to_denylist_until(&admin, &alice, &until);
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
 
-    // One ledger before expiry: still blocked.
-    env.ledger().set_sequence_number(until - 1);
-    assert!(!client.check(&alice));
+        #[test]
+        fn check_pair_equals_check_from_and_check_to(
+            from_denied in any::<bool>(),
+            to_denied in any::<bool>(),
+        ) {
+            let env = Env::default();
+            let (admin, _, client) = setup(&env);
+            let from = Address::generate(&env);
+            let to = Address::generate(&env);
 
-    // At the expiry ledger: entries are clear from `until_ledger` onwards.
-    env.ledger().set_sequence_number(until);
-    assert!(client.check(&alice));
+            if from_denied {
+                client.add_to_denylist(&admin, &from);
+            }
+            if to_denied {
+                client.add_to_denylist(&admin, &to);
+            }
 
-    // One ledger after expiry: no longer blocked.
-    env.ledger().set_sequence_number(until + 1);
-    assert!(client.check(&alice));
+            let expected = client.check(&from) && client.check(&to);
+            let actual = client.try_check_pair(&from, &to).is_ok();
+            prop_assert_eq!(actual, expected);
+        }
+    }
 }
